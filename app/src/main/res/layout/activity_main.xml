@@ -1,0 +1,470 @@
+<?xml version="1.0" encoding="utf-8"?>
+<androidx.constraintlayout.widget.ConstraintLayout
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#000000">
+
+    <!-- Live RTSP Video Stream Player (TextureView enables low-latency frame extraction for VPR) -->
+    <androidx.media3.ui.PlayerView
+        android:id="@+id/playerView"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        app:use_controller="false"
+        app:resize_mode="fit"
+        app:surface_type="texture_view"
+        app:layout_constraintTop_toTopOf="parent"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toEndOf="parent" />
+
+    <!-- Local Device / Emulator Camera View (Mac Webcam / VirtualScene 3D Room / Phone Camera) -->
+    <TextureView
+        android:id="@+id/cameraTextureView"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        android:visibility="gone"
+        app:layout_constraintTop_toTopOf="parent"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toEndOf="parent" />
+
+    <!-- Smart Glasses Indoor Visual Navigation HUD Overlay (Part B) -->
+    <com.victoragbara.imno_phone_receiver.NavigationHudView
+        android:id="@+id/navigationHudView"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        android:clickable="false"
+        android:focusable="false"
+        app:layout_constraintTop_toTopOf="parent"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toEndOf="parent" />
+
+    <!-- Controls Overlay -->
+    <LinearLayout
+        android:id="@+id/overlayContainer"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:background="#E6060D17"
+        android:padding="10dp"
+        app:layout_constraintTop_toTopOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toEndOf="parent">
+
+        <!-- Status Line -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
+            <ProgressBar
+                android:id="@+id/progressBar"
+                style="?android:attr/progressBarStyleSmall"
+                android:layout_width="18dp"
+                android:layout_height="18dp"
+                android:layout_marginEnd="8dp"
+                android:indeterminate="true"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/tvStatus"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="Initializing..."
+                android:textColor="#00FF99"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/btnToggleOverlay"
+                android:layout_width="wrap_content"
+                android:layout_height="28dp"
+                android:minWidth="36dp"
+                android:paddingHorizontal="6dp"
+                android:text="▲ Hide"
+                android:textSize="9sp" />
+        </LinearLayout>
+
+        <!-- Part C Field Trial Telemetry Bar (Scenario / Network / Live Run Timer / Stats) -->
+        <LinearLayout
+            android:id="@+id/partCTrialBarRow"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:layout_marginTop="3dp"
+            android:gravity="center_vertical">
+
+            <TextView
+                android:id="@+id/tvPartCTrialStatus"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:background="#660D1A2B"
+                android:paddingHorizontal="6dp"
+                android:paddingVertical="3dp"
+                android:text="Part C: Lab • PAL3.0 • IDLE (0/10 runs)"
+                android:textColor="#90CAF9"
+                android:textSize="10sp"
+                android:maxLines="1"
+                android:ellipsize="end" />
+
+            <Button
+                android:id="@+id/btnTrialToggleRun"
+                android:layout_width="wrap_content"
+                android:layout_height="28dp"
+                android:layout_marginStart="4dp"
+                android:minWidth="58dp"
+                android:paddingHorizontal="8dp"
+                android:text="● Run"
+                android:textSize="9sp" />
+
+            <Button
+                android:id="@+id/btnTrialSetup"
+                android:layout_width="wrap_content"
+                android:layout_height="28dp"
+                android:layout_marginStart="4dp"
+                android:minWidth="58dp"
+                android:paddingHorizontal="8dp"
+                android:text="🏷 Trial"
+                android:textSize="9sp" />
+        </LinearLayout>
+
+        <!-- Video Source Selection: RTSP | Local Camera | Demo Feed -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:layout_marginTop="4dp"
+            android:gravity="center_vertical">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Source: "
+                android:textColor="#AAAAAA"
+                android:textSize="10sp"
+                android:layout_marginEnd="4dp" />
+
+            <Button
+                android:id="@+id/btnSourceGlassesWs"
+                android:layout_width="0dp"
+                android:layout_height="32dp"
+                android:layout_weight="1.1"
+                android:text="@string/source_glasses_ws"
+                android:textSize="9sp" />
+
+            <Button
+                android:id="@+id/btnSourceRtsp"
+                android:layout_width="0dp"
+                android:layout_height="32dp"
+                android:layout_weight="0.9"
+                android:layout_marginStart="4dp"
+                android:text="@string/source_rtsp"
+                android:textSize="9sp" />
+
+            <Button
+                android:id="@+id/btnSourceCamera"
+                android:layout_width="0dp"
+                android:layout_height="32dp"
+                android:layout_weight="1"
+                android:layout_marginStart="4dp"
+                android:text="@string/source_camera"
+                android:textSize="9sp" />
+
+            <Button
+                android:id="@+id/btnSourceDemo"
+                android:layout_width="0dp"
+                android:layout_height="32dp"
+                android:layout_weight="1"
+                android:layout_marginStart="4dp"
+                android:text="@string/source_demo"
+                android:textSize="9sp" />
+        </LinearLayout>
+
+        <!-- WebSocket Glasses Ingest Controls & Connection Info -->
+        <LinearLayout
+            android:id="@+id/glassesWsControlsRow"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:layout_marginTop="4dp"
+            android:gravity="center_vertical"
+            android:background="#2200E676"
+            android:padding="6dp">
+
+            <TextView
+                android:id="@+id/tvGlassesWsUrl"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:textColor="#00E676"
+                android:textSize="11sp"
+                android:fontFamily="monospace"
+                android:text="ws://...:8080/ingest" />
+
+            <Button
+                android:id="@+id/btnFindGlasses"
+                android:layout_width="wrap_content"
+                android:layout_height="32dp"
+                android:minWidth="56dp"
+                android:layout_marginStart="4dp"
+                android:text="Find"
+                android:textSize="10sp" />
+
+            <Button
+                android:id="@+id/btnCopyGlassesUrl"
+                android:layout_width="wrap_content"
+                android:layout_height="32dp"
+                android:minWidth="56dp"
+                android:layout_marginStart="4dp"
+                android:text="Copy"
+                android:textSize="10sp" />
+        </LinearLayout>
+
+        <!-- Part A: RTSP Stream Controls (visible when Source is RTSP) -->
+        <LinearLayout
+            android:id="@+id/rtspControlsRow"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:layout_marginTop="4dp"
+            android:gravity="center_vertical">
+
+            <EditText
+                android:id="@+id/etRtspUrl"
+                android:layout_width="0dp"
+                android:layout_height="36dp"
+                android:layout_weight="1"
+                android:background="#28FFFFFF"
+                android:hint="@string/rtsp_hint"
+                android:textColorHint="#88FFFFFF"
+                android:textColor="#FFFFFF"
+                android:textSize="11sp"
+                android:paddingHorizontal="8dp"
+                android:singleLine="true"
+                android:inputType="textUri"
+                android:autofillHints="" />
+
+            <Button
+                android:id="@+id/btnConnect"
+                android:layout_width="wrap_content"
+                android:layout_height="36dp"
+                android:minWidth="64dp"
+                android:layout_marginStart="4dp"
+                android:text="@string/btn_connect"
+                android:textSize="10sp" />
+
+            <Button
+                android:id="@+id/btnScan"
+                android:layout_width="wrap_content"
+                android:layout_height="36dp"
+                android:minWidth="52dp"
+                android:layout_marginStart="4dp"
+                android:text="@string/btn_scan"
+                android:textSize="10sp" />
+        </LinearLayout>
+
+        <!-- Part B: Navigation Mode Switcher -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:layout_marginTop="4dp"
+            android:gravity="center_vertical">
+
+            <Button
+                android:id="@+id/btnModeStream"
+                android:layout_width="0dp"
+                android:layout_height="34dp"
+                android:layout_weight="1"
+                android:text="@string/mode_stream"
+                android:textSize="10sp" />
+
+            <Button
+                android:id="@+id/btnModeRecord"
+                android:layout_width="0dp"
+                android:layout_height="34dp"
+                android:layout_weight="1"
+                android:layout_marginStart="4dp"
+                android:text="@string/mode_record"
+                android:textSize="10sp" />
+
+            <Button
+                android:id="@+id/btnModeNavigate"
+                android:layout_width="0dp"
+                android:layout_height="34dp"
+                android:layout_weight="1"
+                android:layout_marginStart="4dp"
+                android:text="@string/mode_navigate"
+                android:textSize="10sp" />
+        </LinearLayout>
+
+        <!-- Part B Runtime Controls (Start / Pause / Stop / Settings / Eval) -->
+        <LinearLayout
+            android:id="@+id/aiRuntimeControlsRow"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:layout_marginTop="4dp"
+            android:gravity="center_vertical">
+
+            <Button
+                android:id="@+id/btnAiStart"
+                android:layout_width="0dp"
+                android:layout_height="35dp"
+                android:layout_weight="1"
+                android:text="@string/btn_start"
+                android:textSize="10sp" />
+
+            <Button
+                android:id="@+id/btnAiPause"
+                android:layout_width="0dp"
+                android:layout_height="35dp"
+                android:layout_weight="1"
+                android:layout_marginStart="4dp"
+                android:text="@string/btn_pause"
+                android:textSize="10sp" />
+
+            <Button
+                android:id="@+id/btnAiStop"
+                android:layout_width="0dp"
+                android:layout_height="35dp"
+                android:layout_weight="1"
+                android:layout_marginStart="4dp"
+                android:text="@string/btn_stop"
+                android:textSize="10sp" />
+
+            <Button
+                android:id="@+id/btnAiSettings"
+                android:layout_width="0dp"
+                android:layout_height="35dp"
+                android:layout_weight="1.15"
+                android:layout_marginStart="4dp"
+                android:text="@string/btn_settings"
+                android:textSize="10sp" />
+
+            <Button
+                android:id="@+id/btnAiEval"
+                android:layout_width="0dp"
+                android:layout_height="35dp"
+                android:layout_weight="1"
+                android:layout_marginStart="4dp"
+                android:text="@string/btn_eval"
+                android:textSize="10sp" />
+        </LinearLayout>
+
+        <!-- Route Recording Direction Tagging Panel (visible in RECORD_ROUTE mode) -->
+        <LinearLayout
+            android:id="@+id/recordControlsContainer"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:layout_marginTop="4dp"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnDirLeft"
+                    android:layout_width="0dp"
+                    android:layout_height="34dp"
+                    android:layout_weight="1"
+                    android:text="⬅️ Left"
+                    android:textSize="10sp" />
+
+                <Button
+                    android:id="@+id/btnDirStraight"
+                    android:layout_width="0dp"
+                    android:layout_height="34dp"
+                    android:layout_weight="1"
+                    android:layout_marginStart="4dp"
+                    android:text="⬆️ Straight"
+                    android:textSize="10sp" />
+
+                <Button
+                    android:id="@+id/btnDirRight"
+                    android:layout_width="0dp"
+                    android:layout_height="34dp"
+                    android:layout_weight="1"
+                    android:layout_marginStart="4dp"
+                    android:text="➡️ Right"
+                    android:textSize="10sp" />
+
+                <Button
+                    android:id="@+id/btnDirStairs"
+                    android:layout_width="0dp"
+                    android:layout_height="34dp"
+                    android:layout_weight="1"
+                    android:layout_marginStart="4dp"
+                    android:text="⏫ Stairs"
+                    android:textSize="10sp" />
+
+                <Button
+                    android:id="@+id/btnDirDest"
+                    android:layout_width="0dp"
+                    android:layout_height="34dp"
+                    android:layout_weight="1"
+                    android:layout_marginStart="4dp"
+                    android:text="🏁 Dest"
+                    android:textSize="10sp" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:layout_marginTop="4dp">
+
+                <Button
+                    android:id="@+id/btnCaptureWaypoint"
+                    android:layout_width="0dp"
+                    android:layout_height="35dp"
+                    android:layout_weight="1.5"
+                    android:text="📸 +Save Waypoint"
+                    android:textSize="10sp" />
+
+                <Button
+                    android:id="@+id/btnNewRoute"
+                    android:layout_width="0dp"
+                    android:layout_height="35dp"
+                    android:layout_weight="1"
+                    android:layout_marginStart="4dp"
+                    android:text="🆕 Clear/New"
+                    android:textSize="10sp" />
+
+                <Button
+                    android:id="@+id/btnSelectRoute"
+                    android:layout_width="0dp"
+                    android:layout_height="35dp"
+                    android:layout_weight="1"
+                    android:layout_marginStart="4dp"
+                    android:text="📂 Routes"
+                    android:textSize="10sp" />
+            </LinearLayout>
+        </LinearLayout>
+
+    </LinearLayout>
+
+    <!-- Floating button to restore controls if hidden -->
+    <Button
+        android:id="@+id/btnShowOverlay"
+        android:layout_width="wrap_content"
+        android:layout_height="32dp"
+        android:layout_margin="12dp"
+        android:backgroundTint="#CC112233"
+        android:text="▼ Show Controls"
+        android:textColor="#FFFFFF"
+        android:textSize="10sp"
+        android:visibility="gone"
+        app:layout_constraintTop_toTopOf="parent"
+        app:layout_constraintStart_toStartOf="parent" />
+
+</androidx.constraintlayout.widget.ConstraintLayout>

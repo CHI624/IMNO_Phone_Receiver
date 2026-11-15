@@ -1,0 +1,99 @@
+<?xml version="1.0" encoding="utf-8"?>
+<androidx.constraintlayout.widget.ConstraintLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#000000"
+    android:padding="12dp">
+
+    <!-- Top compact status strip (waveguide friendly: black = transparent) -->
+    <TextView
+        android:id="@+id/tvGlassesConnStatus"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:text="Searching Hotspot/Wi-Fi for phone…"
+        android:textColor="#00E5FF"
+        android:textSize="14sp"
+        android:textStyle="bold"
+        app:layout_constraintTop_toTopOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toStartOf="@id/tvGlassesStreamStats" />
+
+    <TextView
+        android:id="@+id/tvGlassesStreamStats"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="0 FPS • Seq 0"
+        android:textColor="#80E27E"
+        android:textSize="13sp"
+        android:textStyle="bold"
+        app:layout_constraintTop_toTopOf="parent"
+        app:layout_constraintEnd_toEndOf="parent" />
+
+    <!-- Center Waveguide Navigation HUD Prompt from Phone AI -->
+    <LinearLayout
+        android:id="@+id/hudCenterBox"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:gravity="center"
+        app:layout_constraintTop_toBottomOf="@id/tvGlassesConnStatus"
+        app:layout_constraintBottom_toTopOf="@id/bottomActionBar"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toEndOf="parent">
+
+        <TextView
+            android:id="@+id/tvHudDirection"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="● LIVE CAMERA STREAM"
+            android:textColor="#00FF99"
+            android:textSize="28sp"
+            android:textStyle="bold"
+            android:gravity="center" />
+
+        <TextView
+            android:id="@+id/tvHudDistance"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="Auto-discovery enabled (zero manual IP)"
+            android:textColor="#B2EBF2"
+            android:textSize="16sp"
+            android:gravity="center" />
+    </LinearLayout>
+
+    <!-- Bottom minimal controls (supports both touch tap & temple touchpad DPAD_CENTER) -->
+    <LinearLayout
+        android:id="@+id/bottomActionBar"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toEndOf="parent">
+
+        <Button
+            android:id="@+id/btnToggleStream"
+            android:layout_width="wrap_content"
+            android:layout_height="38dp"
+            android:focusable="true"
+            android:text="⏸ Pause"
+            android:textSize="12sp"
+            android:textColor="#FFFFFF"
+            android:backgroundTint="#1E3A5F" />
+
+        <Button
+            android:id="@+id/btnRescanPhone"
+            android:layout_width="wrap_content"
+            android:layout_height="38dp"
+            android:layout_marginStart="12dp"
+            android:focusable="true"
+            android:text="🔄 Reconnect Phone"
+            android:textSize="12sp"
+            android:textColor="#FFFFFF"
+            android:backgroundTint="#1E3A5F" />
+    </LinearLayout>
+
+</androidx.constraintlayout.widget.ConstraintLayout>
