@@ -144,4 +144,26 @@ class PartCTraceLoggerTest {
         assertEquals(1, corpus.byScenario[TrialScenario.OFFICE]?.qualifyingRuns)
         assertEquals(0, corpus.byScenario[TrialScenario.LAB]?.qualifyingRuns)
     }
+
+    @Test
+    fun staysIdleAndWritesNoFilesUntilStartRunIsExplicitlyCalled() {
+        val rootDir = tempFolder.newFolder("part_c_idle_test")
+        val logger = PartCTraceLogger(rootDir = rootDir)
+
+        logger.recordStreamEvent("WS_CONNECTED", "192.168.175.141")
+        logger.recordStreamFrame(
+            source = VideoSourceMode.GLASSES_WEBSOCKET,
+            mode = NavigationAppMode.STREAM_ONLY,
+            seq = 1,
+            senderTimestampRaw = 1_794_500_000_000L,
+            payloadBytes = 24_000,
+            decodeLatencyMs = 5.0
+        )
+        logger.recordNetworkRtt(10.0)
+        logger.recordTxBytes(128)
+
+        assertFalse(logger.isRunActive())
+        assertEquals(null, logger.getCurrentSnapshot())
+        assertEquals(0, rootDir.listFiles()?.size ?: 0)
+    }
 }

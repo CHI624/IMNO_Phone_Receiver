@@ -237,10 +237,11 @@ def parse_part_c_run(run_dir: Path):
     }
 
 
-def collect_runs(traces_dir: Path, include_demo: bool = False):
+def collect_runs(traces_dir: Path, include_demo: bool = False, include_all: bool = False):
     candidate_roots = [traces_dir / "part_c_traces", traces_dir]
     seen_dirs = set()
     runs = []
+    skipped_artifacts = 0
     for root in candidate_roots:
         if not root.exists():
             continue
@@ -255,8 +256,11 @@ def collect_runs(traces_dir: Path, include_demo: bool = False):
                 continue
             if not include_demo and parsed["video_source"] == "DEMO_FEED":
                 continue
+            if not include_all and (parsed["duration_sec"] < MIN_RUN_DURATION_SEC or parsed["total_frames"] < 30):
+                skipped_artifacts += 1
+                continue
             runs.append(parsed)
-    return runs
+    return runs, skipped_artifacts
 
 
 def generate_sample_corpus(sample_dir: Path):
@@ -696,6 +700,7 @@ def main():
     parser.add_argument("--traces-dir", default=str(script_dir / "raw_traces"), help="Directory containing part_c_traces/")
     parser.add_argument("--out-dir", default=str(script_dir / "figures"), help="Directory for output tables & figures")
     parser.add_argument("--include-demo", action="store_true", help="Include DEMO_FEED test runs in statistics")
+    parser.add_argument("--include-all", action="store_true", help="Include <30s and 0-frame idle artifact runs in statistics")
     parser.add_argument("--generate-sample", action="store_true", help="Generate synthetic multi-scenario/network sample corpus and analyze it")
     args = parser.parse_args()
 
@@ -708,7 +713,9 @@ def main():
         traces_dir = sample_dir
         print(f"Generated synthetic verification traces under: {sample_dir}")
 
-    runs = collect_runs(traces_dir, include_demo=args.include_demo)
+    runs, skipped_artifacts = collect_runs(traces_dir, include_demo=args.include_demo, include_all=args.include_all)
+    if skipped_artifacts > 0:
+        print(f"Filtered out {skipped_artifacts} empty (<30 frames) or short (<30s) idle artifacts from KPI statistics (pass --include-all to include).")
     if not runs:
         print(f"No Part C run traces found under: {traces_dir}")
         print("Run the app on hardware (or pass --generate-sample to test plotting) first.")

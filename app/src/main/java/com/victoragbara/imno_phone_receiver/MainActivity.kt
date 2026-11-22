@@ -87,7 +87,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnSourceDemo: Button
     private lateinit var glassesWsControlsRow: View
     private lateinit var tvGlassesWsUrl: TextView
+    private lateinit var etGlassesTarget: EditText
     private lateinit var btnFindGlasses: Button
+    private lateinit var btnConnectGlasses: Button
     private lateinit var btnCopyGlassesUrl: Button
 
     // Embedded WebSocket Ingest Server & Dynamic Network Discovery for Smart Glasses
@@ -261,7 +263,9 @@ class MainActivity : AppCompatActivity() {
         btnSourceDemo = findViewById(R.id.btnSourceDemo)
         glassesWsControlsRow = findViewById(R.id.glassesWsControlsRow)
         tvGlassesWsUrl = findViewById(R.id.tvGlassesWsUrl)
+        etGlassesTarget = findViewById(R.id.etGlassesTarget)
         btnFindGlasses = findViewById(R.id.btnFindGlasses)
+        btnConnectGlasses = findViewById(R.id.btnConnectGlasses)
         btnCopyGlassesUrl = findViewById(R.id.btnCopyGlassesUrl)
 
         btnModeStream = findViewById(R.id.btnModeStream)
@@ -343,7 +347,14 @@ class MainActivity : AppCompatActivity() {
             if (videoSourceMode != VideoSourceMode.GLASSES_WEBSOCKET) {
                 switchVideoSource(VideoSourceMode.GLASSES_WEBSOCKET)
             }
-            withLocalNetworkPermission { discoverGlassesOnNetwork() }
+            withLocalNetworkPermission { discoverGlassesOnNetwork(forceSlotRefresh = true) }
+        }
+
+        btnConnectGlasses.setOnClickListener {
+            if (videoSourceMode != VideoSourceMode.GLASSES_WEBSOCKET) {
+                switchVideoSource(VideoSourceMode.GLASSES_WEBSOCKET)
+            }
+            withLocalNetworkPermission { connectFromGlassesTargetSlot() }
         }
 
         btnCopyGlassesUrl.setOnClickListener {
@@ -466,12 +477,15 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 val snapshot = networkDiscovery.snapshotNow()
+                clearStaleGlassesTargetIfNeeded(snapshot)
                 updateGlassesUrlDisplay(snapshot)
+                networkDiscovery.updateWsPort(activeWsPort())
                 networkDiscovery.refreshAndBroadcast(lastDetectedPeerIp)
 
                 val activeClient = glassesWsServer?.connectedClientAddress?.get()
                 val wsUrl = formatIngestUrl(snapshot)
                 if (activeClient != null) {
+                    updateGlassesTargetSlot(activeClient)
                     setStatus("Source: 👓 Glasses Active ($activeClient). Tap 'Rec Route' or 'Navigate'.")
                 } else if (wsUrl != null) {
                     setStatus("Source: 👓 Glasses Stream ($wsUrl) — Tap 'Find' or START on glasses.")
@@ -692,7 +706,6 @@ class MainActivity : AppCompatActivity() {
             lastFrameTickTimeMs = 0L
         }
         runtimeState = AiRuntimeState.RUNNING
-        ensurePartCRunStarted(allowDemo = false)
         partCLogger.updateActiveContext(appMode = appMode, routeId = activeRoute?.id ?: "none")
         navigationHudView.runtimeState = runtimeState
         updateUiForModeAndState()
@@ -1351,6 +1364,7 @@ class MainActivity : AppCompatActivity() {
         val wsPort = glassesWsServer?.localPort() ?: GlassesWebSocketServer.DEFAULT_PORT
         networkDiscovery.start(wsPort)
         val snapshot = networkDiscovery.snapshotNow()
+        clearStaleGlassesTargetIfNeeded(snapshot)
         updateGlassesUrlDisplay(snapshot)
         if (partCLogger.isRunActive()) {
             mainHandler.removeCallbacks(trialTickerRunnable)
@@ -1427,37 +1441,19 @@ class MainActivity : AppCompatActivity() {
             .apply()
     }
 
-    private fun ensurePartCRunStarted(allowDemo: Boolean = false) {
-        if (!::partCLogger.isInitialized) return
-        if (!allowDemo && videoSourceMode == VideoSourceMode.DEMO_FEED) return
-        val wasActive = partCLogger.isRunActive()
-        partCLogger.ensureRunActive(
-            scenario = navConfig.trialScenario,
-            networkType = navConfig.trialNetworkType,
-            videoSource = videoSourceMode,
-            appMode = appMode,
-            routeId = activeRoute?.id ?: "none",
-            peerIp = lastDetectedPeerIp ?: ""
-        )
-        if (!wasActive) {
-            mainHandler.post {
-                mainHandler.removeCallbacks(trialTickerRunnable)
-                mainHandler.post(trialTickerRunnable)
-            }
-        }
-    }
-
     private fun startManualPartCRun() {
+        val activePeer = glassesWsServer?.connectedClientAddress?.get() ?: lastDetectedPeerIp ?: ""
         partCLogger.startRun(
             scenario = navConfig.trialScenario,
             networkType = navConfig.trialNetworkType,
             videoSource = videoSourceMode,
             appMode = appMode,
             routeId = activeRoute?.id ?: "none",
-            peerIp = lastDetectedPeerIp ?: ""
+            peerIp = activePeer
         )
         mainHandler.removeCallbacks(trialTickerRunnable)
         mainHandler.post(trialTickerRunnable)
+        updatePartCTrialUi()
         Toast.makeText(
             this,
             "Part C trace started: ${navConfig.trialScenario.shortLabel} • ${navConfig.trialNetworkType.shortLabel}",
@@ -1624,7 +1620,9 @@ class MainActivity : AppCompatActivity() {
                 override fun onNetworkSnapshotChanged(snapshot: GlassesNetworkDiscovery.LocalNetworkSnapshot) {
                     runOnUiThread {
                         ensureGlassesWebSocketServerRunning()
+                        clearStaleGlassesTargetIfNeeded(snapshot)
                         updateGlassesUrlDisplay(snapshot)
+                        networkDiscovery.updateWsPort(activeWsPort())
                         if (videoSourceMode == VideoSourceMode.GLASSES_WEBSOCKET &&
                             glassesWsServer?.connectedClientAddress?.get() == null &&
                             hasLocalNetworkPermission()
@@ -1637,18 +1635,20 @@ class MainActivity : AppCompatActivity() {
                 override fun onGlassesEndpointDiscovered(endpoint: GlassesNetworkDiscovery.DiscoveredEndpoint) {
                     lastDetectedPeerIp = endpoint.host
                     runOnUiThread {
-                        if (glassesWsServer?.connectedClientAddress?.get() == null &&
-                            endpoint.url.startsWith("rtsp://", ignoreCase = true) &&
+                        if (endpoint.url.startsWith("rtsp://", ignoreCase = true) &&
+                            glassesWsServer?.connectedClientAddress?.get() == null &&
                             player == null
                         ) {
+                            updateGlassesTargetSlot(endpoint.host, fullUrl = endpoint.url)
                             etRtspUrl.setText(endpoint.url)
                             setStatus("Discovered glasses stream (${endpoint.source}) at ${endpoint.url} — connecting…")
                             startStream(endpoint.url)
                         } else if (videoSourceMode == VideoSourceMode.GLASSES_WEBSOCKET &&
                             glassesWsServer?.connectedClientAddress?.get() == null
                         ) {
+                            updateGlassesTargetSlot(endpoint.host)
                             val wsUrl = formatIngestUrl(networkDiscovery.snapshotNow())
-                            setStatus("Glasses seen at ${endpoint.host} (${endpoint.source}) • Server ready at ${wsUrl ?: "local IP"}")
+                            setStatus("Glasses seen at ${endpoint.host} (${endpoint.source}) • Connecting to ${wsUrl ?: "local IP"}…")
                         }
                     }
                 }
@@ -1656,6 +1656,7 @@ class MainActivity : AppCompatActivity() {
                 override fun onPeerPingObserved(peerIp: String) {
                     lastDetectedPeerIp = peerIp
                     runOnUiThread {
+                        updateGlassesTargetSlot(peerIp)
                         if (videoSourceMode == VideoSourceMode.GLASSES_WEBSOCKET &&
                             glassesWsServer?.connectedClientAddress?.get() == null
                         ) {
@@ -1678,6 +1679,7 @@ class MainActivity : AppCompatActivity() {
     private fun initGlassesWebSocketServer() {
         val listener = object : GlassesWebSocketServer.Listener {
             override fun onServerStarted(port: Int) {
+                networkDiscovery.updateWsPort(port)
                 runOnUiThread {
                     updateGlassesUrlDisplay(networkDiscovery.snapshotNow())
                 }
@@ -1685,12 +1687,12 @@ class MainActivity : AppCompatActivity() {
 
             override fun onClientConnected(clientAddress: String) {
                 lastDetectedPeerIp = clientAddress
-                ensurePartCRunStarted(allowDemo = false)
                 partCLogger.updateActiveContext(peerIp = clientAddress)
                 partCLogger.recordStreamEvent("WS_CONNECTED", clientAddress)
                 runOnUiThread {
                     stopDiscovery()
                     progressBar.isVisible = false
+                    updateGlassesTargetSlot(clientAddress, forceOverwrite = true)
                     setStatus("Glasses connected from $clientAddress! Receiving camera stream…")
                     Toast.makeText(this@MainActivity, "Glasses connected from $clientAddress", Toast.LENGTH_SHORT).show()
                     if (videoSourceMode != VideoSourceMode.GLASSES_WEBSOCKET &&
@@ -1721,7 +1723,6 @@ class MainActivity : AppCompatActivity() {
                 decodeLatencyMs: Double
             ) {
                 lastGlassesFrameArrivalNs = System.nanoTime()
-                ensurePartCRunStarted(allowDemo = false)
                 partCLogger.recordStreamFrame(
                     source = VideoSourceMode.GLASSES_WEBSOCKET,
                     mode = appMode,
@@ -1845,16 +1846,113 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun discoverGlassesOnNetwork(quietIfEmpty: Boolean = false) {
+    private fun activeWsPort(): Int =
+        glassesWsServer?.localPort() ?: GlassesWebSocketServer.DEFAULT_PORT
+
+    private fun parseHostFromGlassesSlot(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isBlank()) return null
+        if (trimmed.contains("://")) {
+            return runCatching { URI(trimmed).host }.getOrNull()?.takeIf { it.isNotBlank() }
+        }
+        return trimmed.substringBefore('/').substringBefore(':').takeIf { it.isNotBlank() }
+    }
+
+    private fun isIpInSnapshotSubnets(ip: String?, snapshot: GlassesNetworkDiscovery.LocalNetworkSnapshot): Boolean {
+        if (ip.isNullOrBlank()) return false
+        val ipPrefix = ip.substringBeforeLast('.', "")
+        if (ipPrefix.isBlank()) return false
+        return snapshot.interfaces.any { it.ip.substringBeforeLast('.', "") == ipPrefix }
+    }
+
+    private fun clearStaleGlassesTargetIfNeeded(snapshot: GlassesNetworkDiscovery.LocalNetworkSnapshot) {
+        if (glassesWsServer?.connectedClientAddress?.get() != null) return
+        if (!isIpInSnapshotSubnets(lastDetectedPeerIp, snapshot)) {
+            lastDetectedPeerIp = null
+        }
+        val slotHost = parseHostFromGlassesSlot(etGlassesTarget.text.toString())
+        if (!etGlassesTarget.hasFocus() && slotHost != null && !isIpInSnapshotSubnets(slotHost, snapshot)) {
+            etGlassesTarget.setText("")
+        }
+    }
+
+    private fun updateGlassesTargetSlot(peerIp: String, fullUrl: String? = null, forceOverwrite: Boolean = false) {
+        if (peerIp.isBlank() || peerIp == "unknown") return
+        if (!forceOverwrite && etGlassesTarget.hasFocus()) return
+        val formatted = fullUrl ?: "$peerIp:${activeWsPort()}"
+        if (etGlassesTarget.text.toString() != formatted) {
+            etGlassesTarget.setText(formatted)
+        }
+    }
+
+    private fun connectFromGlassesTargetSlot() {
         ensureGlassesWebSocketServerRunning()
         val snapshot = networkDiscovery.snapshotNow()
+        networkDiscovery.updateWsPort(activeWsPort())
+
+        val raw = etGlassesTarget.text.toString().trim()
+        if (raw.isBlank()) {
+            discoverGlassesOnNetwork(forceSlotRefresh = true)
+            return
+        }
+        if (raw.startsWith("rtsp://", ignoreCase = true)) {
+            val normalized = RtspAddress.normalize(raw)
+            if (normalized != null) {
+                etRtspUrl.setText(normalized)
+                startStream(normalized)
+                return
+            }
+        }
+        val targetHost = parseHostFromGlassesSlot(raw)
+        if (targetHost == null) {
+            Toast.makeText(this, "Enter glasses IP (e.g. 192.168.175.141) or tap Find.", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        lastDetectedPeerIp = targetHost
+        updateGlassesTargetSlot(targetHost, forceOverwrite = true)
+        networkDiscovery.refreshAndBroadcast(targetPeerIp = targetHost)
+
+        val wsUrl = formatIngestUrl(snapshot)
+        setStatus("Inviting glasses at $targetHost to stream on ${wsUrl ?: "port ${activeWsPort()}"}…")
+        progressBar.isVisible = true
+
+        // Also check if this peer hosts a confirmed RTSP server (only switch if SDP 200 OK responds and WS didn't connect)
+        Thread {
+            val probe = probeHost(targetHost, scanGeneration.get())
+            runOnUiThread {
+                progressBar.isVisible = false
+                if (glassesWsServer?.connectedClientAddress?.get() != null) return@runOnUiThread
+                if (probe != null && probe.streamConfirmed) {
+                    etRtspUrl.setText(probe.url)
+                    setStatus("Starting confirmed RTSP stream from ${probe.url}…")
+                    startStream(probe.url)
+                } else {
+                    networkDiscovery.refreshAndBroadcast(targetPeerIp = targetHost)
+                    setStatus("Ready for $targetHost at ${wsUrl ?: snapshot.preferredIp} — auto-connecting stream…")
+                }
+            }
+        }.start()
+    }
+
+    private fun discoverGlassesOnNetwork(
+        quietIfEmpty: Boolean = false,
+        forceSlotRefresh: Boolean = false
+    ) {
+        ensureGlassesWebSocketServerRunning()
+        val snapshot = networkDiscovery.snapshotNow()
+        clearStaleGlassesTargetIfNeeded(snapshot)
         updateGlassesUrlDisplay(snapshot)
-        networkDiscovery.refreshAndBroadcast(lastDetectedPeerIp)
+        networkDiscovery.updateWsPort(activeWsPort())
+        val slotHost = parseHostFromGlassesSlot(etGlassesTarget.text.toString())
+        val probeTarget = lastDetectedPeerIp ?: slotHost
+        networkDiscovery.refreshAndBroadcast(probeTarget)
 
         val activeClient = glassesWsServer?.connectedClientAddress?.get()
         val wsUrl = formatIngestUrl(snapshot)
         if (activeClient != null) {
             progressBar.isVisible = false
+            updateGlassesTargetSlot(activeClient, forceOverwrite = true)
             setStatus("Glasses connected from $activeClient! Streaming at ${wsUrl ?: "local ingest"}.")
             return
         }
@@ -1880,22 +1978,28 @@ class MainActivity : AppCompatActivity() {
             probeRtspDirect = false,
             checkReachablePeers = true,
             statusPrefix = "Finding glasses",
-            onFinished = { _, fallbackServer, reachablePeers ->
+            onFinished = { confirmedStream, _, reachablePeers ->
                 if (glassesWsServer?.connectedClientAddress?.get() != null) return@runHostScan
-                if (fallbackServer != null) {
-                    etRtspUrl.setText(fallbackServer.url)
-                    setStatus("Found glasses stream at ${fallbackServer.url} — connecting…")
-                    startStream(fallbackServer.url)
+                if (confirmedStream != null) {
+                    updateGlassesTargetSlot(
+                        parseHostFromGlassesSlot(confirmedStream.url) ?: "",
+                        fullUrl = confirmedStream.url,
+                        forceOverwrite = true
+                    )
+                    etRtspUrl.setText(confirmedStream.url)
+                    setStatus("Found confirmed RTSP stream at ${confirmedStream.url} — connecting…")
+                    startStream(confirmedStream.url)
                 } else if (reachablePeers.isNotEmpty()) {
                     val primaryPeer = reachablePeers.first()
                     lastDetectedPeerIp = primaryPeer
+                    updateGlassesTargetSlot(primaryPeer, forceOverwrite = forceSlotRefresh)
                     networkDiscovery.refreshAndBroadcast(primaryPeer)
                     val peerSummary = reachablePeers.take(3).joinToString(", ")
-                    setStatus("Found device(s) on network ($peerSummary)! Ready at ${wsUrl ?: snapshot.preferredIp} — Tap START on glasses.")
+                    setStatus("Found glasses ($peerSummary)! Added $primaryPeer:${activeWsPort()} & inviting ${wsUrl ?: snapshot.preferredIp}…")
                 } else if (!quietIfEmpty) {
-                    setStatus("Ready at ${wsUrl ?: snapshot.preferredIp}. No glasses on network yet — connect glasses to Hotspot.")
+                    setStatus("Ready at ${wsUrl ?: snapshot.preferredIp}. No glasses found yet — ensure glasses are on same network.")
                 } else {
-                    setStatus("Source: 👓 Glasses Stream (${wsUrl ?: snapshot.preferredIp}) — On glasses tap START.")
+                    setStatus("Source: 👓 Glasses Stream (${wsUrl ?: snapshot.preferredIp}) — Open IMNO Glasses Streamer.")
                 }
             }
         )
@@ -1969,6 +2073,10 @@ class MainActivity : AppCompatActivity() {
                             }
                             if (isPeerAlive) {
                                 reachablePeers.add(host)
+                                if (lastDetectedPeerIp == null) {
+                                    lastDetectedPeerIp = host
+                                    runOnUiThread { updateGlassesTargetSlot(host) }
+                                }
                                 networkDiscovery.refreshAndBroadcast(targetPeerIp = host)
                             }
 
@@ -2179,7 +2287,6 @@ class MainActivity : AppCompatActivity() {
                         }
                         Player.STATE_READY -> runOnUiThread {
                             if (player === exoPlayer) {
-                                ensurePartCRunStarted(allowDemo = false)
                                 partCLogger.recordStreamEvent("RTSP_BUFFERING_END", url)
                                 progressBar.isVisible = false
                                 setStatus("Streaming live from $url — Tap 'Rec Route' or 'Navigate'!")

@@ -186,44 +186,83 @@
                 android:textSize="9sp" />
         </LinearLayout>
 
-        <!-- WebSocket Glasses Ingest Controls & Connection Info -->
+        <!-- WebSocket Glasses Ingest Controls & Dynamic Peer Slot -->
         <LinearLayout
             android:id="@+id/glassesWsControlsRow"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:orientation="horizontal"
+            android:orientation="vertical"
             android:layout_marginTop="4dp"
-            android:gravity="center_vertical"
             android:background="#2200E676"
             android:padding="6dp">
 
-            <TextView
-                android:id="@+id/tvGlassesWsUrl"
-                android:layout_width="0dp"
+            <LinearLayout
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:textColor="#00E676"
-                android:textSize="11sp"
-                android:fontFamily="monospace"
-                android:text="ws://...:8080/ingest" />
+                android:orientation="horizontal"
+                android:gravity="center_vertical">
 
-            <Button
-                android:id="@+id/btnFindGlasses"
-                android:layout_width="wrap_content"
-                android:layout_height="32dp"
-                android:minWidth="56dp"
-                android:layout_marginStart="4dp"
-                android:text="Find"
-                android:textSize="10sp" />
+                <TextView
+                    android:id="@+id/tvGlassesWsUrl"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:textColor="#00E676"
+                    android:textSize="11sp"
+                    android:fontFamily="monospace"
+                    android:text="ws://...:8080/ingest" />
 
-            <Button
-                android:id="@+id/btnCopyGlassesUrl"
-                android:layout_width="wrap_content"
-                android:layout_height="32dp"
-                android:minWidth="56dp"
-                android:layout_marginStart="4dp"
-                android:text="Copy"
-                android:textSize="10sp" />
+                <Button
+                    android:id="@+id/btnCopyGlassesUrl"
+                    android:layout_width="wrap_content"
+                    android:layout_height="30dp"
+                    android:minWidth="52dp"
+                    android:layout_marginStart="4dp"
+                    android:text="Copy"
+                    android:textSize="10sp" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:layout_marginTop="4dp"
+                android:gravity="center_vertical">
+
+                <EditText
+                    android:id="@+id/etGlassesTarget"
+                    android:layout_width="0dp"
+                    android:layout_height="34dp"
+                    android:layout_weight="1"
+                    android:background="#28FFFFFF"
+                    android:hint="Auto-detecting glasses IP…"
+                    android:textColorHint="#88FFFFFF"
+                    android:textColor="#FFFFFF"
+                    android:textSize="11sp"
+                    android:fontFamily="monospace"
+                    android:paddingHorizontal="8dp"
+                    android:singleLine="true"
+                    android:inputType="textUri"
+                    android:autofillHints="" />
+
+                <Button
+                    android:id="@+id/btnFindGlasses"
+                    android:layout_width="wrap_content"
+                    android:layout_height="34dp"
+                    android:minWidth="56dp"
+                    android:layout_marginStart="4dp"
+                    android:text="Find"
+                    android:textSize="10sp" />
+
+                <Button
+                    android:id="@+id/btnConnectGlasses"
+                    android:layout_width="wrap_content"
+                    android:layout_height="34dp"
+                    android:minWidth="62dp"
+                    android:layout_marginStart="4dp"
+                    android:text="Start"
+                    android:textSize="10sp" />
+            </LinearLayout>
         </LinearLayout>
 
         <!-- Part A: RTSP Stream Controls (visible when Source is RTSP) -->

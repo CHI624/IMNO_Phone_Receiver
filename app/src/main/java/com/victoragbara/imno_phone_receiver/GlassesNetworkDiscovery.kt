@@ -114,6 +114,18 @@ class GlassesNetworkDiscovery(
         releaseMulticastLock()
     }
 
+    fun updateWsPort(wsPort: Int) {
+        if (wsPort <= 0) return
+        val prevPort = currentWsPort.getAndSet(wsPort)
+        if (!isRunning.get()) return
+        if (prevPort != wsPort || registrationListener == null) {
+            val snapshot = lastSnapshotRef.get() ?: collectNetworkSnapshot(context)
+            lastSnapshotRef.set(snapshot)
+            restartNsd(snapshot)
+            sendUdpAnnounceAsync(snapshot, targetPeerIp = null)
+        }
+    }
+
     fun snapshotNow(): LocalNetworkSnapshot {
         val snapshot = collectNetworkSnapshot(context)
         lastSnapshotRef.set(snapshot)

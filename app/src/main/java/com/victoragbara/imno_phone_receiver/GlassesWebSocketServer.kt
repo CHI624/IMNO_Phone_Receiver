@@ -70,6 +70,7 @@ class GlassesWebSocketServer(
 
     private val isRunning = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
+    @Volatile private var boundPort: Int = port
     private var acceptThread: Thread? = null
 
     private val activeSocketRef = AtomicReference<Socket?>()
@@ -87,7 +88,7 @@ class GlassesWebSocketServer(
 
     fun isListening(): Boolean = isRunning.get() && serverSocket?.isClosed == false
 
-    fun localPort(): Int = serverSocket?.localPort ?: port
+    fun localPort(): Int = serverSocket?.localPort ?: boundPort
 
     fun start() {
         if (isRunning.getAndSet(true)) return
@@ -98,9 +99,7 @@ class GlassesWebSocketServer(
         val bindLatch = CountDownLatch(1)
         val thread = Thread({
             try {
-                val server = ServerSocket()
-                server.reuseAddress = true
-                server.bind(InetSocketAddress("0.0.0.0", port))
+                val server = bindServerSocket(port)
                 serverSocket = server
                 bindLatch.countDown()
                 runCatching { Log.i(TAG, "WebSocket server bound on 0.0.0.0:${server.localPort}") }
@@ -598,8 +597,36 @@ class GlassesWebSocketServer(
         runCatching { sendExecutorRef.getAndSet(null)?.shutdownNow() }
     }
 
+    private fun bindServerSocket(preferredPort: Int): ServerSocket {
+        val candidates = if (preferredPort <= 0) {
+            listOf(0)
+        } else {
+            (listOf(preferredPort) + FALLBACK_PORTS + 0).distinct()
+        }
+        var lastError: Exception? = null
+        for (candidate in candidates) {
+            val server = ServerSocket()
+            try {
+                server.reuseAddress = true
+                server.bind(InetSocketAddress("0.0.0.0", candidate))
+                boundPort = server.localPort
+                if (preferredPort > 0 && candidate != preferredPort) {
+                    runCatching {
+                        Log.w(TAG, "Primary port $preferredPort busy; bound fallback WebSocket port ${server.localPort}")
+                    }
+                }
+                return server
+            } catch (e: Exception) {
+                lastError = e
+                runCatching { server.close() }
+            }
+        }
+        throw lastError ?: IOException("Unable to bind WebSocket server")
+    }
+
     companion object {
         const val DEFAULT_PORT = 8080
+        private val FALLBACK_PORTS = listOf(8082, 8083, 8084, 8085)
         private const val HANDSHAKE_TIMEOUT_MS = 5_000
         private const val READ_KEEPALIVE_MS = 10_000
         private const val HEADER_SIZE = 12

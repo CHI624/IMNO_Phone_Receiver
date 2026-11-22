@@ -323,6 +323,36 @@ class GlassesWebSocketServerTest {
         }
     }
 
+    @Test
+    fun fallsBackToAvailablePortWhenPreferredPortIsBusy() {
+        val blocker = java.net.ServerSocket(0)
+        val busyPort = blocker.localPort
+        val startedLatch = CountDownLatch(1)
+        val boundPortRef = AtomicInteger(-1)
+
+        val server = GlassesWebSocketServer(
+            port = busyPort,
+            listener = object : GlassesWebSocketServer.Listener by noopListener() {
+                override fun onServerStarted(port: Int) {
+                    boundPortRef.set(port)
+                    startedLatch.countDown()
+                }
+            }
+        )
+
+        try {
+            server.start()
+            assertTrue("Server should bind a fallback port cleanly", startedLatch.await(3, TimeUnit.SECONDS))
+            val boundPort = boundPortRef.get()
+            assertTrue("Expected bound port > 0, got $boundPort", boundPort > 0)
+            assertTrue("Fallback port must differ from occupied port $busyPort", boundPort != busyPort)
+            assertEquals(boundPort, server.localPort())
+        } finally {
+            server.stop()
+            blocker.close()
+        }
+    }
+
     private fun writeMaskedClientFrame(out: OutputStream, fin: Boolean, opcode: Int, payload: ByteArray) {
         val b0 = (if (fin) 0x80 else 0x00) or (opcode and 0x0F)
         out.write(b0)

@@ -75,15 +75,17 @@ class PhoneReceiverFinder(private val context: Context) {
                     return@Thread
                 }
 
-                // 1. Instant check: cached phone host + Wi-Fi DHCP server/gateway (Hotspot hosts typically sit at .1 or cached)
+                // 1. Instant check: cached phone host + Wi-Fi DHCP server/gateway across supported receiver ports
                 val quickHosts = linkedSetOf<String>()
                 if (!cachedHost.isNullOrBlank()) quickHosts.add(cachedHost.trim())
                 quickHosts.addAll(getDhcpCandidateHosts())
                 for (host in quickHosts) {
-                    if (!isSearching.get() || foundOnce.get()) return@Thread
-                    verifyHttpDiscover(host, DEFAULT_WS_PORT, timeoutMs = 400)?.let { url ->
-                        deliverFound(DiscoveredPhone(url, host, DEFAULT_WS_PORT, "FastProbe"))
-                        return@Thread
+                    for (port in CANDIDATE_WS_PORTS) {
+                        if (!isSearching.get() || foundOnce.get()) return@Thread
+                        verifyHttpDiscover(host, port, timeoutMs = 300)?.let { url ->
+                            deliverFound(DiscoveredPhone(url, host, port, "FastProbe"))
+                            return@Thread
+                        }
                     }
                 }
 
@@ -215,7 +217,17 @@ class PhoneReceiverFinder(private val context: Context) {
                         if (ifaces.any { it.ip == senderIp }) continue
                         val payload = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
                         extractDiscoveredPhoneFromUdpJson(payload, senderIp)?.let { found ->
-                            return found
+                            val verifiedUrl = verifyHttpDiscover(found.host, found.port, timeoutMs = 350)
+                            if (verifiedUrl != null) {
+                                return found.copy(wsUrl = verifiedUrl)
+                            }
+                            // Only accept unverified UDP endpoint if fallback ports aren't active
+                            for (altPort in CANDIDATE_WS_PORTS) {
+                                if (altPort == found.port) continue
+                                verifyHttpDiscover(found.host, altPort, timeoutMs = 220)?.let { url ->
+                                    return DiscoveredPhone(url, found.host, altPort, "UDP")
+                                }
+                            }
                         }
                     } catch (_: java.net.SocketTimeoutException) {
                         // loop
@@ -256,13 +268,16 @@ class PhoneReceiverFinder(private val context: Context) {
         try {
             val futures = candidates.map { host ->
                 pool.submit {
-                    if (!isSearching.get() || foundOnce.get() || discovered != null) return@submit
-                    val url = verifyHttpDiscover(host, DEFAULT_WS_PORT, timeoutMs = 260)
-                    if (url != null) {
-                        synchronized(this) {
-                            if (discovered == null) {
-                                discovered = DiscoveredPhone(url, host, DEFAULT_WS_PORT, "SubnetScan")
+                    for (port in CANDIDATE_WS_PORTS) {
+                        if (!isSearching.get() || foundOnce.get() || discovered != null) return@submit
+                        val url = verifyHttpDiscover(host, port, timeoutMs = 220)
+                        if (url != null) {
+                            synchronized(this) {
+                                if (discovered == null) {
+                                    discovered = DiscoveredPhone(url, host, port, "SubnetScan")
+                                }
                             }
+                            return@submit
                         }
                     }
                 }
@@ -356,6 +371,7 @@ class PhoneReceiverFinder(private val context: Context) {
 
     companion object {
         const val DEFAULT_WS_PORT = 8080
+        val CANDIDATE_WS_PORTS = intArrayOf(8080, 8082, 8083, 8084, 8085)
         const val DISCOVERY_UDP_PORT = 8081
         const val NSD_SERVICE_TYPE = "_imno-glasses._tcp."
 
