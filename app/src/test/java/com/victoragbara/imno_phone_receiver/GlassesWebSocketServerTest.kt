@@ -353,6 +353,55 @@ class GlassesWebSocketServerTest {
         }
     }
 
+    @Test
+    fun sendsAdaptiveBitrateControlDirectiveOverWebSocket() {
+        val startedLatch = CountDownLatch(1)
+        val connectedLatch = CountDownLatch(1)
+        val txBytesTotal = AtomicInteger(0)
+
+        val server = GlassesWebSocketServer(
+            port = 0,
+            listener = object : GlassesWebSocketServer.Listener by noopListener() {
+                override fun onServerStarted(port: Int) = startedLatch.countDown()
+                override fun onClientConnected(clientAddress: String) = connectedLatch.countDown()
+                override fun onTxBytesSent(bytes: Int) {
+                    txBytesTotal.addAndGet(bytes)
+                }
+            }
+        )
+
+        try {
+            server.start()
+            assertTrue(startedLatch.await(3, TimeUnit.SECONDS))
+            val port = server.localPort()
+            openWebSocketClient(port).use { sock ->
+                assertTrue(connectedLatch.await(3, TimeUnit.SECONDS))
+                val profile = AdaptiveBitrateController.StreamProfile(
+                    tier = AdaptiveBitrateController.Tier.LOW,
+                    reason = "rtt=220ms"
+                )
+                val expectedJson = GlassesWebSocketServer.buildStreamControlJson(profile)
+                assertTrue(expectedJson.contains("\"type\":\"ctrl\""))
+                assertTrue(expectedJson.contains("\"jpegQuality\":35"))
+                assertTrue(expectedJson.contains("\"minIntervalMs\":135"))
+
+                server.sendStreamControl(profile)
+                sock.soTimeout = 2_000
+                val dataIn = java.io.DataInputStream(sock.getInputStream())
+                val b0 = dataIn.readUnsignedByte()
+                val b1 = dataIn.readUnsignedByte()
+                assertEquals(0x81, b0) // FIN + TEXT frame
+                val len = b1 and 0x7F
+                val payload = ByteArray(len)
+                dataIn.readFully(payload)
+                assertEquals(expectedJson, String(payload, Charsets.UTF_8))
+                waitUntil(1000) { txBytesTotal.get() >= len + 2 }
+            }
+        } finally {
+            server.stop()
+        }
+    }
+
     private fun writeMaskedClientFrame(out: OutputStream, fin: Boolean, opcode: Int, payload: ByteArray) {
         val b0 = (if (fin) 0x80 else 0x00) or (opcode and 0x0F)
         out.write(b0)

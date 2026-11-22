@@ -145,7 +145,8 @@ data class NavigationConfig(
     val streamQualityCondition: StreamQualityCondition = StreamQualityCondition.HIGH,
     val simulatedEnvPerturbation: Boolean = false,
     val trialScenario: TrialScenario = TrialScenario.LAB,
-    val trialNetworkType: TrialNetworkType = TrialNetworkType.PAL3_0
+    val trialNetworkType: TrialNetworkType = TrialNetworkType.PAL3_0,
+    val adaptiveBitrateEnabled: Boolean = true
 )
 
 /**

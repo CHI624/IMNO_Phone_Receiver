@@ -95,6 +95,8 @@ class MainActivity : AppCompatActivity() {
     // Embedded WebSocket Ingest Server & Dynamic Network Discovery for Smart Glasses
     private var glassesWsServer: GlassesWebSocketServer? = null
     private lateinit var networkDiscovery: GlassesNetworkDiscovery
+    private val abrController = AdaptiveBitrateController()
+    @Volatile private var lastThumbWaypointId: String? = null
     @Volatile private var lastDetectedPeerIp: String? = null
     private var autoDiscoveryPending: Boolean = true
     private val latestGlassesBitmap = AtomicReference<Bitmap?>()
@@ -990,7 +992,13 @@ class MainActivity : AppCompatActivity() {
                                 result = locResult,
                                 e2ePipelineMs = e2eLatencyMs
                             )
-                            val matchedThumb = routeRepository.loadWaypointThumbnail(locResult.matchedWaypoint?.imagePath)
+                            val matchedWpId = locResult.matchedWaypoint?.id
+                            val matchedThumb = if (matchedWpId != null && matchedWpId != lastThumbWaypointId) {
+                                lastThumbWaypointId = matchedWpId
+                                routeRepository.loadWaypointThumbnail(locResult.matchedWaypoint?.imagePath)
+                            } else {
+                                null
+                            }
                             runOnUiThread {
                                 navigationHudView.latestLocalization = locResult
                                 if (matchedThumb != null) {
@@ -1265,9 +1273,14 @@ class MainActivity : AppCompatActivity() {
             text = "Auto-capture keyframes while walking"
             isChecked = navConfig.autoRecordWaypoints
         }
+        val cbAdaptiveBitrate = CheckBox(this).apply {
+            text = "Part D: Closed-Loop Adaptive Bitrate (ABR)"
+            isChecked = navConfig.adaptiveBitrateEnabled
+        }
         container.addView(cbTopological)
         container.addView(cbIllumNorm)
         container.addView(cbAutoRecord)
+        container.addView(cbAdaptiveBitrate)
 
         val scrollView = ScrollView(this).apply { addView(container) }
 
@@ -1276,6 +1289,7 @@ class MainActivity : AppCompatActivity() {
             .setView(scrollView)
             .setPositiveButton("Apply") { _, _ ->
                 val newEmbMode = EmbeddingMode.values()[embeddingSpinner.selectedItemPosition]
+                val newAbrEnabled = cbAdaptiveBitrate.isChecked
                 navConfig = navConfig.copy(
                     embeddingMode = newEmbMode,
                     inferenceIntervalMs = intervals[intervalSpinner.selectedItemPosition],
@@ -1285,8 +1299,10 @@ class MainActivity : AppCompatActivity() {
                     streamQualityCondition = StreamQualityCondition.values()[qualitySpinner.selectedItemPosition],
                     useTopologicalPrior = cbTopological.isChecked,
                     illuminationNormalization = cbIllumNorm.isChecked,
-                    autoRecordWaypoints = cbAutoRecord.isChecked
+                    autoRecordWaypoints = cbAutoRecord.isChecked,
+                    adaptiveBitrateEnabled = newAbrEnabled
                 )
+                abrController.setEnabled(newAbrEnabled)?.let { applyAbrProfileUpdate(it) }
                 if (activeRoute?.id == RouteRepository.DEMO_ROUTE_ID && activeRoute?.embeddingMode != newEmbMode) {
                     routeRepository.deleteRoute(RouteRepository.DEMO_ROUTE_ID)
                     activeRoute = routeRepository.ensureDemoRouteExists(newEmbMode)
@@ -1689,6 +1705,9 @@ class MainActivity : AppCompatActivity() {
                 lastDetectedPeerIp = clientAddress
                 partCLogger.updateActiveContext(peerIp = clientAddress)
                 partCLogger.recordStreamEvent("WS_CONNECTED", clientAddress)
+                abrController.reset()
+                abrController.setEnabled(navConfig.adaptiveBitrateEnabled)
+                glassesWsServer?.sendStreamControl(abrController.currentProfile())
                 runOnUiThread {
                     stopDiscovery()
                     progressBar.isVisible = false
@@ -1723,6 +1742,7 @@ class MainActivity : AppCompatActivity() {
                 decodeLatencyMs: Double
             ) {
                 lastGlassesFrameArrivalNs = System.nanoTime()
+                abrController.onFrameArrival()?.let { applyAbrProfileUpdate(it) }
                 partCLogger.recordStreamFrame(
                     source = VideoSourceMode.GLASSES_WEBSOCKET,
                     mode = appMode,
@@ -1739,6 +1759,7 @@ class MainActivity : AppCompatActivity() {
 
             override fun onNetworkRttMeasured(rttMs: Double) {
                 partCLogger.recordNetworkRtt(rttMs)
+                abrController.onRttSample(rttMs)?.let { applyAbrProfileUpdate(it) }
             }
 
             override fun onTxBytesSent(bytes: Int) {
@@ -1765,7 +1786,12 @@ class MainActivity : AppCompatActivity() {
                         navigationHudView.simulatedFeedBitmap = bitmap
                         navigationHudView.postInvalidate()
                         if (appMode == NavigationAppMode.STREAM_ONLY) {
-                            setStatus("Glasses Live Stream: ${bitmap.width}x${bitmap.height} • $glassesCurrentFps FPS • Seq #$seq")
+                            val abrTag = if (abrController.isEnabled()) {
+                                "ABR:${abrController.currentProfile().tier.label}"
+                            } else {
+                                "ABR:OFF"
+                            }
+                            setStatus("Glasses Live Stream: ${bitmap.width}x${bitmap.height} • $glassesCurrentFps FPS • $abrTag • Seq #$seq")
                         }
                     }
                 }
@@ -1804,6 +1830,14 @@ class MainActivity : AppCompatActivity() {
         glassesWsServer = server
         sharedWsServer = server
         server.start()
+    }
+
+    private fun applyAbrProfileUpdate(profile: AdaptiveBitrateController.StreamProfile) {
+        glassesWsServer?.sendStreamControl(profile)
+        partCLogger.recordStreamEvent(
+            "ABR_PROFILE",
+            "${profile.tier.label}:q=${profile.jpegQuality},ms=${profile.minIntervalMs},${profile.reason}"
+        )
     }
 
     private fun formatIngestUrl(snapshot: GlassesNetworkDiscovery.LocalNetworkSnapshot): String? {

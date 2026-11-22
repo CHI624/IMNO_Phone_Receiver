@@ -242,6 +242,12 @@ class GlassesWebSocketClient(
     }
 
     companion object {
+        data class StreamControlDirective(
+            val tier: String,
+            val jpegQuality: Int,
+            val minIntervalMs: Long
+        )
+
         private const val OPCODE_TEXT = 0x01
         private const val OPCODE_BINARY = 0x02
         private const val OPCODE_CLOSE = 0x08
@@ -250,6 +256,29 @@ class GlassesWebSocketClient(
         private const val MAX_SERVER_PAYLOAD = 1024 * 1024L
         private const val RFC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
         private const val BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+        private val CTRL_TYPE_REGEX = Regex(""""type"\s*:\s*"ctrl"""")
+        private val CTRL_TIER_REGEX = Regex(""""tier"\s*:\s*"([^"]+)"""")
+        private val CTRL_QUALITY_REGEX = Regex(""""jpegQuality"\s*:\s*(\d+)""")
+        private val CTRL_INTERVAL_REGEX = Regex(""""minIntervalMs"\s*:\s*(\d+)""")
+
+        /**
+         * Parses a Part D closed-loop ABR control directive JSON message (`{"type":"ctrl",...}`).
+         */
+        fun parseStreamControlDirective(rawJson: String): StreamControlDirective? {
+            if (!CTRL_TYPE_REGEX.containsMatchIn(rawJson)) return null
+            val quality = CTRL_QUALITY_REGEX.find(rawJson)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                ?: return null
+            val interval = CTRL_INTERVAL_REGEX.find(rawJson)?.groupValues?.getOrNull(1)?.toLongOrNull()
+                ?: return null
+            val tier = CTRL_TIER_REGEX.find(rawJson)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+                ?: "ABR"
+            return StreamControlDirective(
+                tier = tier,
+                jpegQuality = quality.coerceIn(CameraFrameStreamer.MIN_JPEG_QUALITY, CameraFrameStreamer.MAX_JPEG_QUALITY),
+                minIntervalMs = interval.coerceIn(CameraFrameStreamer.MIN_FRAME_INTERVAL_MS, CameraFrameStreamer.MAX_FRAME_INTERVAL_MS)
+            )
+        }
 
         fun encodeVideoFramePacket(seq: Int, timestampMs: Long, jpegBytes: ByteArray): ByteArray {
             return ByteBuffer.allocate(12 + jpegBytes.size)

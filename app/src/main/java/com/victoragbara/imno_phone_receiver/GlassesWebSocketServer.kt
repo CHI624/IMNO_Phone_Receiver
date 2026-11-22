@@ -514,6 +514,14 @@ class GlassesWebSocketServer(
         }
     }
 
+    /**
+     * Part D: Pushes a closed-loop adaptive bitrate control directive to `:glasses`
+     * so JPEG quality and capture pacing adapt dynamically to measured RTT/jitter/stalls.
+     */
+    fun sendStreamControl(profile: AdaptiveBitrateController.StreamProfile) {
+        sendText(buildStreamControlJson(profile))
+    }
+
     private fun sendRawFrame(opcode: Int, payload: ByteArray) {
         if (!isRunning.get()) return
         val out = activeOutputRef.get() ?: return
@@ -646,6 +654,11 @@ class GlassesWebSocketServer(
         private const val RTT_PROBE_INTERVAL_MS = 1_000L
         private const val RTT_PING_MAGIC = 0x52545450 // "RTTP"
         private const val TAG = "GlassesWebSocketServer"
+
+        internal fun buildStreamControlJson(profile: AdaptiveBitrateController.StreamProfile): String {
+            val safeReason = profile.reason.replace("\\", "\\\\").replace("\"", "'")
+            return """{"type":"ctrl","tier":"${profile.tier.label}","jpegQuality":${profile.jpegQuality},"minIntervalMs":${profile.minIntervalMs},"reason":"$safeReason"}"""
+        }
 
         internal fun buildRttPingPayload(sentNs: Long): ByteArray {
             return ByteBuffer.allocate(12)

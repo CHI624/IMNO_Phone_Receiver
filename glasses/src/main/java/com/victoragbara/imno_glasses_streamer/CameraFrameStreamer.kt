@@ -38,9 +38,28 @@ class CameraFrameStreamer(
     @Volatile private var lastEmitTimeMs: Long = 0L
     private var targetWidth = 640
     private var targetHeight = 480
-    private val minIntervalMs = 66L // ~15 FPS max to keep latency & Wi-Fi airtime balanced
+    @Volatile private var minIntervalMs: Long = DEFAULT_MIN_INTERVAL_MS
+    @Volatile private var jpegQuality: Int = DEFAULT_JPEG_QUALITY
     private var nv21Scratch: ByteArray? = null
     private val jpegOut = ByteArrayOutputStream(48 * 1024)
+
+    /**
+     * Part D: Dynamically adjusts JPEG compression quality and capture pacing in response
+     * to closed-loop ABR control directives from the phone receiver.
+     */
+    fun updateStreamProfile(jpegQuality: Int, minIntervalMs: Long) {
+        this.jpegQuality = jpegQuality.coerceIn(MIN_JPEG_QUALITY, MAX_JPEG_QUALITY)
+        this.minIntervalMs = minIntervalMs.coerceIn(MIN_FRAME_INTERVAL_MS, MAX_FRAME_INTERVAL_MS)
+    }
+
+    fun resetStreamProfile() {
+        this.jpegQuality = DEFAULT_JPEG_QUALITY
+        this.minIntervalMs = DEFAULT_MIN_INTERVAL_MS
+    }
+
+    fun currentJpegQuality(): Int = jpegQuality
+
+    fun currentMinIntervalMs(): Long = minIntervalMs
 
     @SuppressLint("MissingPermission")
     fun start() {
@@ -76,7 +95,7 @@ class CameraFrameStreamer(
                     if (nowMs - lastEmitTimeMs < minIntervalMs) return@setOnImageAvailableListener
                     lastEmitTimeMs = nowMs
 
-                    val jpeg = encodeYuvImageToJpeg(img, quality = 72)
+                    val jpeg = encodeYuvImageToJpeg(img, quality = jpegQuality)
                     if (jpeg.isNotEmpty()) {
                         onJpegFrame(jpeg, img.width, img.height, nowMs)
                     }
@@ -227,5 +246,14 @@ class CameraFrameStreamer(
         if (sizes.isNullOrEmpty()) return Size(640, 480)
         sizes.firstOrNull { it.width == 640 && it.height == 480 }?.let { return it }
         return sizes.minByOrNull { abs(it.width - 640) + abs(it.height - 480) } ?: Size(640, 480)
+    }
+
+    companion object {
+        const val DEFAULT_JPEG_QUALITY = 72
+        const val MIN_JPEG_QUALITY = 25
+        const val MAX_JPEG_QUALITY = 85
+        const val DEFAULT_MIN_INTERVAL_MS = 66L
+        const val MIN_FRAME_INTERVAL_MS = 50L
+        const val MAX_FRAME_INTERVAL_MS = 250L
     }
 }

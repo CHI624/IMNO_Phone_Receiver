@@ -48,6 +48,7 @@ class GlassesMainActivity : AppCompatActivity() {
     private val isDestroyedFlag = AtomicBoolean(false)
 
     private var activeWsUrl: String? = null
+    @Volatile private var activeAbrTier: String = "HIGH"
     private var fpsCounter = 0
     private var currentFps = 0
     private var lastFpsTickMs = 0L
@@ -100,6 +101,8 @@ class GlassesMainActivity : AppCompatActivity() {
             }
 
             override fun onDisconnected(reason: String) {
+                cameraStreamer.resetStreamProfile()
+                activeAbrTier = "HIGH"
                 runOnUiThread {
                     tvConnStatus.text = "Reconnecting ($reason)…"
                     if (!isDestroyedFlag.get() && isStreamingEnabled.get()) {
@@ -248,8 +251,9 @@ class GlassesMainActivity : AppCompatActivity() {
                             runOnUiThread {
                                 tvStreamStats.text = String.format(
                                     Locale.US,
-                                    "%d FPS • Seq #%d",
+                                    "%d FPS • %s • Seq #%d",
                                     currentFps,
+                                    activeAbrTier,
                                     lastSentSeq
                                 )
                             }
@@ -268,6 +272,20 @@ class GlassesMainActivity : AppCompatActivity() {
     }
 
     private fun handleIncomingHudJson(rawText: String) {
+        GlassesWebSocketClient.parseStreamControlDirective(rawText)?.let { ctrl ->
+            cameraStreamer.updateStreamProfile(ctrl.jpegQuality, ctrl.minIntervalMs)
+            activeAbrTier = "${ctrl.tier}(Q${ctrl.jpegQuality})"
+            runOnUiThread {
+                tvStreamStats.text = String.format(
+                    Locale.US,
+                    "%d FPS • %s • Seq #%d",
+                    currentFps,
+                    activeAbrTier,
+                    lastSentSeq
+                )
+            }
+            return
+        }
         runCatching {
             val obj = JSONObject(rawText)
             when (obj.optString("type")) {

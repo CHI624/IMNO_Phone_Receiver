@@ -37,6 +37,28 @@ class GlassesStreamerProtocolTest {
     }
 
     @Test
+    fun parsesAndClampsAbrStreamControlDirectives() {
+        val ctrl = GlassesWebSocketClient.parseStreamControlDirective(
+            """{"type":"ctrl","tier":"LOW","jpegQuality":35,"minIntervalMs":135,"reason":"rtt=240ms"}"""
+        )
+        assertNotNull(ctrl)
+        assertEquals("LOW", ctrl!!.tier)
+        assertEquals(35, ctrl.jpegQuality)
+        assertEquals(135L, ctrl.minIntervalMs)
+
+        // Out-of-range directives are clamped safely
+        val clamped = GlassesWebSocketClient.parseStreamControlDirective(
+            """{"type":"ctrl","tier":"EXTREME","jpegQuality":5,"minIntervalMs":999}"""
+        )
+        assertNotNull(clamped)
+        assertEquals(CameraFrameStreamer.MIN_JPEG_QUALITY, clamped!!.jpegQuality)
+        assertEquals(CameraFrameStreamer.MAX_FRAME_INTERVAL_MS, clamped.minIntervalMs)
+
+        // Non-control HUD messages are ignored
+        assertNull(GlassesWebSocketClient.parseStreamControlDirective("""{"type":"msg","text":"LEFT"}"""))
+    }
+
+    @Test
     fun videoPacketEncodingMatchesPhoneReceiverHeaderLayout() {
         val fakeJpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x11, 0x22, 0xFF.toByte(), 0xD9.toByte())
         val packet = GlassesWebSocketClient.encodeVideoFramePacket(seq = 42, timestampMs = 1_794_537_120_000L, jpegBytes = fakeJpeg)
