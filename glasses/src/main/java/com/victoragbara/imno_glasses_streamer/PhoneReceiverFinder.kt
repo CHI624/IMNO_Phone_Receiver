@@ -161,8 +161,7 @@ class PhoneReceiverFinder(private val context: Context) {
                                     @Suppress("DEPRECATION")
                                     val host = resolved.host?.hostAddress ?: return
                                     val port = if (resolved.port > 0) resolved.port else DEFAULT_WS_PORT
-                                    val url = verifyHttpDiscover(host, port, timeoutMs = 500)
-                                        ?: "ws://$host:$port/ingest"
+                                    val url = verifyHttpDiscover(host, port, timeoutMs = 500) ?: return
                                     deliverFound(DiscoveredPhone(url, host, port, "mDNS"))
                                 }
                             }
