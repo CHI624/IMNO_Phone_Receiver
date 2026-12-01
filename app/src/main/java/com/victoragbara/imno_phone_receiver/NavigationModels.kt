@@ -161,7 +161,8 @@ data class RouteWaypoint(
     val embedding: FloatArray,
     val imagePath: String? = null,
     val referenceBrightness: Float = 128f,
-    val referenceEdgeDensity: Float = 0.1f
+    val referenceEdgeDensity: Float = 0.1f,
+    val headingYawDeg: Float? = null
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true

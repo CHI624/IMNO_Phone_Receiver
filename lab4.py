@@ -7,7 +7,7 @@ Usage: python3 lab4.py [CASE] [Input pcap file] [Destination website]
 import sys
 from collections import Counter, defaultdict
 
-from scapy.all import ARP, BOOTP, DHCP, DNS, DNSRR, Ether, IP, PcapReader, UDP
+from scapy.all import ARP, BOOTP, DHCP, DNS, DNSRR, Ether, IP, PcapReader, UDP, linehexdump
 from scapy.layers.dhcp import DHCPTypes
 
 DHCP_NAMES = {k: v.upper() for k, v in DHCPTypes.items()}
@@ -87,11 +87,10 @@ def print_case_b(path, my_ip, gw, my_mac):
         if not pkt.haslayer(ARP):
             continue
         a = pkt[ARP]
-        if req is None:
-            if (a.op == 1 and a.psrc == my_ip and a.pdst == gw
-                    and a.hwsrc.lower() == my_mac):
-                req = (n, pkt)
-        elif a.op == 2 and a.psrc == gw and a.pdst == my_ip:
+        if (a.op == 1 and a.psrc == my_ip and a.pdst == gw
+                and a.hwsrc.lower() == my_mac):
+            req = (n, pkt)
+        elif req is not None and a.op == 2 and a.psrc == gw and a.pdst == my_ip:
             rep = (n, pkt)
             gw_mac = a.hwsrc.lower()
             break
@@ -99,7 +98,7 @@ def print_case_b(path, my_ip, gw, my_mac):
     for item in (req, rep):
         if item:
             print("Frame %d" % item[0])
-            print("Hex: %s" % bytes(item[1]).hex())
+            print("Content: %s" % linehexdump(item[1], onlyhex=1, dump=True))
     print("IPAddr-gateway: %s" % gw)
     print("MACAddr-gateway: %s" % gw_mac)
 
@@ -127,24 +126,28 @@ def print_case_c(path, site, my_ip, my_mac):
     if "://" in site:  # accept a full URL; keep only the host name
         site = site.split("://", 1)[1]
     site = site.split("/")[0].split("?")[0].split("#")[0].split(":")[0].rstrip(".")
-    names = {site, "www." + site}
-    if site.startswith("www."):
-        names.add(site[4:])
-    query = resp = None
+    alt = site[4:] if site.startswith("www.") else "www." + site
+    exact_q, exact_pair = {}, None
+    alt_q, alt_pair = {}, None
     for n, pkt in packets(path):
         if not (pkt.haslayer(DNS) and pkt.haslayer(IP) and pkt.haslayer(UDP)):
             continue
         dns = pkt[DNS]
         name, qtype = qname(dns)
-        if name not in names:
-            continue
-        if query is None:
+        if name == site:
             if dns.qr == 0 and qtype == 1 and pkt[Ether].src.lower() == my_mac:
-                query = (n, pkt, name)
-        elif (dns.qr == 1 and dns.id == query[1][DNS].id
-              and pkt[IP].dst == query[1][IP].src and a_records(dns)):
-            resp = (n, pkt)
-            break
+                exact_q[dns.id] = (n, pkt, name)
+            elif (dns.qr == 1 and dns.id in exact_q
+                  and pkt[IP].dst == exact_q[dns.id][1][IP].src and a_records(dns)):
+                exact_pair = (exact_q[dns.id], (n, pkt))
+                break
+        elif alt_pair is None and name == alt:
+            if dns.qr == 0 and qtype == 1 and pkt[Ether].src.lower() == my_mac:
+                alt_q[dns.id] = (n, pkt, name)
+            elif (dns.qr == 1 and dns.id in alt_q
+                  and pkt[IP].dst == alt_q[dns.id][1][IP].src and a_records(dns)):
+                alt_pair = (alt_q[dns.id], (n, pkt))
+    query, resp = (exact_pair or alt_pair) or (None, None)
     print("CASE C:")
     if query:
         print("Frame %d" % query[0])

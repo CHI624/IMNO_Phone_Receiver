@@ -337,6 +337,383 @@ class VisualNavigationTest {
         )
     }
 
+    @Test
+    fun imuHeadingFusionGuidesThrough90DegreeCornerAndBlankWallWithoutDropping() {
+        val wp0Scene = RouteRepository.generateCorridorWaypointPixels(0, 64, 64)
+        val wp1Scene = RouteRepository.generateCorridorWaypointPixels(4, 64, 64) // distinct scene around 90 deg right corner
+        val wp2Scene = RouteRepository.generateCorridorWaypointPixels(6, 64, 64)
+        val wp3Scene = RouteRepository.generateCorridorWaypointPixels(9, 64, 64)
+
+        val route = NavigationRoute(
+            id = "live_route_imu_90deg",
+            name = "IMU 90-Degree Turn Route",
+            createdAtMs = 0L,
+            embeddingMode = EmbeddingMode.HYBRID_SPATIAL_VPR,
+            waypoints = listOf(
+                Triple(wp0Scene, NavigationDirection.RIGHT, 0f),
+                Triple(wp1Scene, NavigationDirection.FORWARD, 90f),
+                Triple(wp2Scene, NavigationDirection.FORWARD, 90f),
+                Triple(wp3Scene, NavigationDirection.DESTINATION, 90f)
+            ).mapIndexed { idx, (px, dir, yaw) ->
+                RouteWaypoint(
+                    index = idx,
+                    id = "imu_wp_$idx",
+                    timestampMs = idx * 1400L,
+                    direction = dir,
+                    label = "WP ${idx + 1}",
+                    embedding = VisualPlaceEmbeddingExtractor.extractFromRgbPixels(px, 64, 64).embedding,
+                    headingYawDeg = yaw
+                )
+            }.toMutableList()
+        )
+
+        val localizer = VisualPlaceLocalizer()
+        val config = NavigationConfig()
+
+        // Suppose live session starts at an arbitrary gyro zero (+40 deg offset from recording)
+        val wp0Ext = VisualPlaceEmbeddingExtractor.extractFromRgbPixels(wp0Scene, 64, 64)
+        val atCorner = localizer.localize(route, wp0Ext, config, liveYawDeg = 40f)
+        assertTrue("Expected confident lock at WP 0", atCorner.isConfident)
+        assertEquals("At 90 deg right corner, should immediately steer RIGHT", NavigationDirection.RIGHT, atCorner.recommendedDirection)
+
+        // Mid-turn facing a completely blank beige wall (+45 deg rotated -> liveYaw = 85 deg)
+        val blankWallPixels = IntArray(64 * 64) { 0xFFD2CCC0.toInt() }
+        val blankExt = VisualPlaceEmbeddingExtractor.extractFromRgbPixels(blankWallPixels, 64, 64)
+        val midTurn = localizer.localize(route, blankExt, config, liveYawDeg = 85f)
+        assertTrue("Blank wall mid-turn should hold confidence via IMU grace window", midTurn.isConfident)
+        assertEquals("Should stay anchored at WP 0 during blank wall", 0, midTurn.matchedIndex)
+        assertEquals("Halfway through right turn should still guide RIGHT", NavigationDirection.RIGHT, midTurn.recommendedDirection)
+
+        // Completed the 90 deg right turn (liveYaw = 130 deg -> remaining turn = 0 deg):
+        // smoothly transitions to FORWARD over a few steady frames without single-frame flicker
+        var finishedTurn = midTurn
+        repeat(4) {
+            finishedTurn = localizer.localize(route, blankExt, config, liveYawDeg = 130f)
+        }
+        assertEquals("After rotating 90 deg right, should transition smoothly to FORWARD", NavigationDirection.FORWARD, finishedTurn.recommendedDirection)
+
+        // User turns WRONG way (left instead of right -> liveYaw = 0 deg -> remaining = +130 deg)
+        var wrongWay = finishedTurn
+        repeat(3) {
+            wrongWay = localizer.localize(route, wp0Ext, config, liveYawDeg = 0f)
+        }
+        assertEquals("Turning left at a right corner must still steer RIGHT", NavigationDirection.RIGHT, wrongWay.recommendedDirection)
+    }
+
+    @Test
+    fun pureVisualZeroOverlap90DegreeCornerHonorsTurnTagAndBlocksBackwardBlankWallJump() {
+        val scenes = (0 until 6).map { RouteRepository.generateCorridorWaypointPixels(it, 64, 64) }
+        val route = NavigationRoute(
+            id = "live_route_visual_90deg",
+            name = "Visual 90-Degree Turn Route",
+            createdAtMs = 0L,
+            embeddingMode = EmbeddingMode.HYBRID_SPATIAL_VPR,
+            waypoints = scenes.mapIndexed { idx, px ->
+                RouteWaypoint(
+                    index = idx,
+                    id = "vis_wp_$idx",
+                    timestampMs = idx * 1400L,
+                    direction = when (idx) {
+                        3 -> NavigationDirection.LEFT
+                        5 -> NavigationDirection.DESTINATION
+                        else -> NavigationDirection.FORWARD
+                    },
+                    label = "WP ${idx + 1}",
+                    embedding = VisualPlaceEmbeddingExtractor.extractFromRgbPixels(px, 64, 64).embedding
+                )
+            }.toMutableList()
+        )
+        // WP 3 is flanked by FORWARD (WP 2) and FORWARD (WP 4) -> mark WP 4 as LEFT too or verify non-isolated corner entry
+        route.waypoints[4] = route.waypoints[4].copy(direction = NavigationDirection.SLIGHT_LEFT)
+
+        val localizer = VisualPlaceLocalizer()
+        val config = NavigationConfig()
+
+        // Walk cleanly to WP 3 (sharp 90 deg LEFT corner where WP 3 & WP 4 are completely distinct scenes)
+        for (i in 0..3) {
+            val ext = VisualPlaceEmbeddingExtractor.extractFromRgbPixels(scenes[i], 64, 64)
+            localizer.localize(route, ext, config)
+        }
+        val atCorner = localizer.localize(
+            route,
+            VisualPlaceEmbeddingExtractor.extractFromRgbPixels(scenes[3], 64, 64),
+            config
+        )
+        assertEquals(3, atCorner.matchedIndex)
+        assertTrue(
+            "Zero-overlap 90 deg corner tagged LEFT should output LEFT/SLIGHT_LEFT instead of FORWARD, got ${atCorner.recommendedDirection}",
+            atCorner.recommendedDirection == NavigationDirection.LEFT ||
+                atCorner.recommendedDirection == NavigationDirection.SLIGHT_LEFT
+        )
+
+        // Blank wall frames must never trigger a wild backward jump to WP 0
+        val blankExt = VisualPlaceEmbeddingExtractor.extractFromRgbPixels(IntArray(64 * 64) { 0xFFD5D0C5.toInt() }, 64, 64)
+        repeat(3) {
+            val res = localizer.localize(route, blankExt, config)
+            assertEquals("Blank wall should stay anchored at WP 3", 3, res.matchedIndex)
+        }
+    }
+
+    @Test
+    fun cameraForwardYawFromRotationMatrixMatchesClockwiseRightConvention() {
+        // Portrait phone facing +Y (North): device -Z -> world +Y, so col3 = (0, -1, 0)
+        val facingNorth = floatArrayOf(
+            1f, 0f, 0f,
+            0f, 0f, -1f,
+            0f, 1f, 0f
+        )
+        assertEquals(0f, VisualPlaceLocalizer.cameraForwardYawFromRotationMatrix(facingNorth)!!, 0.5f)
+
+        // Turned 90 deg clockwise (RIGHT) to face +X (East): device -Z -> world +X, so col3 = (-1, 0, 0)
+        val facingEast = floatArrayOf(
+            0f, 0f, -1f,
+            -1f, 0f, 0f,
+            0f, 1f, 0f
+        )
+        assertEquals(90f, VisualPlaceLocalizer.cameraForwardYawFromRotationMatrix(facingEast)!!, 0.5f)
+
+        // Turned 90 deg counter-clockwise (LEFT) to face -X (West): device -Z -> world -X, so col3 = (+1, 0, 0)
+        val facingWest = floatArrayOf(
+            0f, 0f, 1f,
+            1f, 0f, 0f,
+            0f, 1f, 0f
+        )
+        assertEquals(-90f, VisualPlaceLocalizer.cameraForwardYawFromRotationMatrix(facingWest)!!, 0.5f)
+    }
+
+    @Test
+    fun destinationRelocalizesBackToStartWhenUserWalksBackToBeginning() {
+        val scenes = (0..7).map { RouteRepository.generateCorridorWaypointPixels(it, 64, 64) }
+        val waypoints = scenes.mapIndexed { idx, px ->
+            val ext = VisualPlaceEmbeddingExtractor.extractFromRgbPixels(px, 64, 64)
+            RouteWaypoint(
+                index = idx,
+                id = "reloc_$idx",
+                timestampMs = idx * 1000L,
+                direction = if (idx == 7) NavigationDirection.DESTINATION else NavigationDirection.FORWARD,
+                label = "WP ${idx + 1}",
+                embedding = ext.embedding
+            )
+        }.toMutableList()
+        val route = NavigationRoute(
+            id = "live_route_reloc_back",
+            name = "Reloc Back Test",
+            createdAtMs = 1L,
+            embeddingMode = EmbeddingMode.HYBRID_SPATIAL_VPR,
+            waypoints = waypoints
+        )
+
+        val localizer = VisualPlaceLocalizer()
+        val config = NavigationConfig()
+
+        // User starts navigating while standing at the destination (WP 8/8)
+        val atDest = localizer.localize(
+            route,
+            VisualPlaceEmbeddingExtractor.extractFromRgbPixels(scenes[7], 64, 64),
+            config
+        )
+        assertEquals(7, atDest.matchedIndex)
+        assertEquals(NavigationDirection.DESTINATION, atDest.recommendedDirection)
+
+        // User walks back to WP 1 (index 0): must cleanly relocalize back to index 0 within 4 frames!
+        var latest = atDest
+        val wp0Ext = VisualPlaceEmbeddingExtractor.extractFromRgbPixels(scenes[0], 64, 64)
+        repeat(4) {
+            latest = localizer.localize(route, wp0Ext, config)
+        }
+        assertEquals("Should relocalize from DESTINATION back to WP 1 instead of staying trapped", 0, latest.matchedIndex)
+        assertTrue(latest.recommendedDirection != NavigationDirection.DESTINATION)
+    }
+
+    @Test
+    fun degenerateFlatImuHeadingsNearPiFallBackToVisualSteering() {
+        val scenes = (0..6).map { RouteRepository.generateCorridorWaypointPixels(it, 64, 64) }
+        // Simulate old broken iOS route where all yaws were stuck at ~±179 deg
+        val stuckYaws = listOf(-178f, -179f, 179.5f, -177.5f, -179.2f, 178.9f, -179.8f)
+        val waypoints = scenes.mapIndexed { idx, px ->
+            val ext = VisualPlaceEmbeddingExtractor.extractFromRgbPixels(px, 64, 64)
+            RouteWaypoint(
+                index = idx,
+                id = "flat_imu_$idx",
+                timestampMs = idx * 1000L,
+                direction = if (idx == 3) NavigationDirection.LEFT else NavigationDirection.FORWARD,
+                label = "WP ${idx + 1}",
+                embedding = ext.embedding,
+                headingYawDeg = stuckYaws[idx]
+            )
+        }.toMutableList()
+        waypoints[4] = waypoints[4].copy(direction = NavigationDirection.SLIGHT_LEFT)
+
+        val prepared = waypoints.map { VisualPlaceEmbeddingExtractor.prepareEmbedding(it.embedding) }
+        assertTrue(
+            "Stuck ±179 deg yaws across 7 waypoints must be flagged as non-usable IMU",
+            !VisualPlaceLocalizer.hasUsableRecordedImuHeadings(waypoints, prepared)
+        )
+
+        val route = NavigationRoute(
+            id = "live_route_flat_imu",
+            name = "Flat IMU Fallback",
+            createdAtMs = 1L,
+            embeddingMode = EmbeddingMode.HYBRID_SPATIAL_VPR,
+            waypoints = waypoints
+        )
+        val localizer = VisualPlaceLocalizer()
+        val config = NavigationConfig()
+
+        for (i in 0..3) {
+            val ext = VisualPlaceEmbeddingExtractor.extractFromRgbPixels(scenes[i], 64, 64)
+            localizer.localize(route, ext, config, liveYawDeg = -179f)
+        }
+        val atCorner = localizer.localize(
+            route,
+            VisualPlaceEmbeddingExtractor.extractFromRgbPixels(scenes[3], 64, 64),
+            config,
+            liveYawDeg = -179f
+        )
+        assertTrue(
+            "Should fall back to visual LEFT instead of being silenced to FORWARD by stuck IMU, got ${atCorner.recommendedDirection}",
+            atCorner.recommendedDirection == NavigationDirection.LEFT ||
+                atCorner.recommendedDirection == NavigationDirection.SLIGHT_LEFT
+        )
+    }
+
+    @Test
+    fun startupOutlierFollowedByStuckPiYawsStillFlaggedAsDegenerateImu() {
+        val scenes = (0..10).map { RouteRepository.generateCorridorWaypointPixels(it % 8, 64, 64) }
+        // Exact pattern observed on Route 31: WP 1 picked up at 79.65 deg, WP 2..11 frozen at ±179 deg
+        val yaws = listOf(79.65f, -179.08f, -176.96f, 175.0f, 177.18f, -178.58f, 179.97f, 179.69f, 177.74f, 177.87f, 172.18f)
+        val waypoints = scenes.mapIndexed { idx, px ->
+            val ext = VisualPlaceEmbeddingExtractor.extractFromRgbPixels(px, 64, 64)
+            RouteWaypoint(
+                index = idx,
+                id = "r31_$idx",
+                timestampMs = idx * 1000L,
+                direction = NavigationDirection.FORWARD,
+                label = "WP ${idx + 1}",
+                embedding = ext.embedding,
+                headingYawDeg = yaws[idx]
+            )
+        }
+        val prepared = waypoints.map { VisualPlaceEmbeddingExtractor.prepareEmbedding(it.embedding) }
+        assertTrue(
+            "Single WP 1 outlier + 10 stuck ±179 deg yaws must be rejected as non-usable IMU",
+            !VisualPlaceLocalizer.hasUsableRecordedImuHeadings(waypoints, prepared)
+        )
+    }
+
+    @Test
+    fun enclosedRoomDoubleLeftUTurnUsesImuHeadingToPreventOppositeViewAliasing() {
+        // Enclosed room: WP 0..2 look into the room (yaw=0), WP 3 turns left (-90),
+        // WP 4..6 turn left again (-180) looking back across the SAME visually similar room!
+        val roomA = RouteRepository.generateCorridorWaypointPixels(1, 64, 64)
+        val roomB = RouteRepository.generateCorridorWaypointPixels(2, 64, 64)
+        val sideWall = RouteRepository.generateCorridorWaypointPixels(4, 64, 64)
+        // Return leg visually resembles roomB/roomA (shifted slightly) to trigger perceptual aliasing
+        val returnView1 = shiftImagePixels(roomB, 64, 64, shiftX = 2, shiftY = 0)
+        val returnView2 = shiftImagePixels(roomA, 64, 64, shiftX = -2, shiftY = 0)
+        val destTv = RouteRepository.generateCorridorWaypointPixels(6, 64, 64)
+
+        val scenes = listOf(roomA, roomB, roomB, sideWall, returnView1, returnView2, destTv)
+        val yaws = listOf(0f, 0f, 0f, -90f, -180f, -180f, -180f)
+        val dirs = listOf(
+            NavigationDirection.FORWARD,
+            NavigationDirection.FORWARD,
+            NavigationDirection.LEFT,
+            NavigationDirection.LEFT,
+            NavigationDirection.FORWARD,
+            NavigationDirection.FORWARD,
+            NavigationDirection.DESTINATION
+        )
+        val waypoints = scenes.mapIndexed { idx, px ->
+            val ext = VisualPlaceEmbeddingExtractor.extractFromRgbPixels(px, 64, 64)
+            RouteWaypoint(
+                index = idx,
+                id = "uturn_$idx",
+                timestampMs = idx * 1000L,
+                direction = dirs[idx],
+                label = "WP ${idx + 1}",
+                embedding = ext.embedding,
+                headingYawDeg = yaws[idx]
+            )
+        }.toMutableList()
+        val route = NavigationRoute(
+            id = "live_route_enclosed_uturn",
+            name = "Enclosed Room Double Left",
+            createdAtMs = 1L,
+            embeddingMode = EmbeddingMode.HYBRID_SPATIAL_VPR,
+            waypoints = waypoints
+        )
+
+        val localizer = VisualPlaceLocalizer()
+        val config = NavigationConfig()
+
+        // Walk to WP 2 facing 0 deg (before double-left): commits cleanly to LEFT within 2 frames
+        localizer.localize(route, VisualPlaceEmbeddingExtractor.extractFromRgbPixels(scenes[0], 64, 64), config, liveYawDeg = 0f)
+        localizer.localize(route, VisualPlaceEmbeddingExtractor.extractFromRgbPixels(scenes[1], 64, 64), config, liveYawDeg = 0f)
+        val wp2Ext = VisualPlaceEmbeddingExtractor.extractFromRgbPixels(scenes[2], 64, 64)
+        var atFirstLeft = localizer.localize(route, wp2Ext, config, liveYawDeg = 0f)
+        atFirstLeft = localizer.localize(route, wp2Ext, config, liveYawDeg = 0f)
+        assertEquals(2, atFirstLeft.matchedIndex)
+        assertEquals(NavigationDirection.LEFT, atFirstLeft.recommendedDirection)
+
+        // First left (-90 deg) facing side wall (WP 3): must STILL command LEFT for the second 90 deg turn
+        val atSecondLeft = localizer.localize(route, VisualPlaceEmbeddingExtractor.extractFromRgbPixels(scenes[3], 64, 64), config, liveYawDeg = -90f)
+        assertEquals(3, atSecondLeft.matchedIndex)
+        assertEquals(NavigationDirection.LEFT, atSecondLeft.recommendedDirection)
+
+        // Second left (-180 deg) looking back into the visually familiar room:
+        // IMU heading anti-aliasing must advance to WP 4 (180 deg) instead of aliasing back onto WP 1/2 (0 deg)!
+        val returnExt = VisualPlaceEmbeddingExtractor.extractFromRgbPixels(returnView1, 64, 64)
+        var afterUTurn = localizer.localize(route, returnExt, config, liveYawDeg = -180f)
+        repeat(3) {
+            afterUTurn = localizer.localize(route, returnExt, config, liveYawDeg = -180f)
+        }
+        assertEquals("After 180 deg double-left, must match return leg WP 4 instead of opposite-facing room WP 1/2", 4, afterUTurn.matchedIndex)
+        assertEquals(NavigationDirection.FORWARD, afterUTurn.recommendedDirection)
+    }
+
+    @Test
+    fun waypointBoundaryJitterDoesNotOscillateBetweenStraightAndRightTurn() {
+        val scenes = (0..4).map { RouteRepository.generateCorridorWaypointPixels(it, 64, 64) }
+        // Exact Route 36 WP 39..43 pattern: WP 1 straight (113 deg), WP 2 right turn entry (117 -> 142 -> 182 deg)
+        val yaws = listOf(106f, 113f, 117f, 142f, -177f)
+        val waypoints = scenes.mapIndexed { idx, px ->
+            val ext = VisualPlaceEmbeddingExtractor.extractFromRgbPixels(px, 64, 64)
+            RouteWaypoint(
+                index = idx,
+                id = "jitter_$idx",
+                timestampMs = idx * 1000L,
+                direction = if (idx >= 2) NavigationDirection.RIGHT else NavigationDirection.FORWARD,
+                label = "WP ${idx + 1}",
+                embedding = ext.embedding,
+                headingYawDeg = yaws[idx]
+            )
+        }.toMutableList()
+        val route = NavigationRoute(
+            id = "live_route_boundary_jitter",
+            name = "Boundary Jitter Stability",
+            createdAtMs = 1L,
+            embeddingMode = EmbeddingMode.HYBRID_SPATIAL_VPR,
+            waypoints = waypoints
+        )
+
+        val localizer = VisualPlaceLocalizer()
+        val config = NavigationConfig()
+        val wp1Ext = VisualPlaceEmbeddingExtractor.extractFromRgbPixels(scenes[1], 64, 64)
+        val wp2Ext = VisualPlaceEmbeddingExtractor.extractFromRgbPixels(scenes[2], 64, 64)
+
+        // Lock onto WP 2 (turn entry) and commit to RIGHT
+        repeat(3) { localizer.localize(route, wp2Ext, config, liveYawDeg = 117f) }
+        val committed = localizer.localize(route, wp2Ext, config, liveYawDeg = 117f)
+        assertEquals(NavigationDirection.RIGHT, committed.recommendedDirection)
+
+        // Single-frame jitter back to WP 1 and immediately back to WP 2 must NOT flicker to FORWARD!
+        val glitch1 = localizer.localize(route, wp1Ext, config, liveYawDeg = 117f)
+        val backToWp2 = localizer.localize(route, wp2Ext, config, liveYawDeg = 117f)
+        assertEquals("Single-frame boundary jitter must hold RIGHT steadily", NavigationDirection.RIGHT, glitch1.recommendedDirection)
+        assertEquals("Returning to WP 2 must remain RIGHT", NavigationDirection.RIGHT, backToWp2.recommendedDirection)
+    }
+
     private fun buildLoomingHallwayScene(width: Int, height: Int): IntArray {
         val pixels = RouteRepository.generateCorridorWaypointPixels(2, width, height).copyOf()
         // Realistic corridor with mid-field double-door jambs at ~28%..72% that expand outward

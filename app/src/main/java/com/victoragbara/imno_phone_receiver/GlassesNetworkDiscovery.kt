@@ -167,6 +167,10 @@ class GlassesNetworkDiscovery(
                     listener.onNetworkSnapshotChanged(snapshot)
                     restartNsd(snapshot)
                     sendUdpAnnounceInternal(snapshot, targetPeerIp = null)
+                } else if (snapshot.preferredIp != null) {
+                    // Periodic lightweight UDP presence beacon so glasses waking up or roaming
+                    // discover the receiver immediately even when router drops inbound probes
+                    sendUdpAnnounceInternal(snapshot, targetPeerIp = null)
                 }
             },
             2000L,

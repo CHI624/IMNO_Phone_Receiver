@@ -14,6 +14,7 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Pure-Kotlin RFC-6455 WebSocket client matching `GlassesWebSocketServer`:
@@ -32,7 +33,8 @@ class GlassesWebSocketClient(
     }
 
     private val isConnected = AtomicBoolean(false)
-    private val isClosing = AtomicBoolean(false)
+    private val isConnecting = AtomicBoolean(false)
+    private val activeSessionId = AtomicLong(0L)
     private val sendSeq = AtomicInteger(0)
     private val rng = SecureRandom()
 
@@ -43,9 +45,16 @@ class GlassesWebSocketClient(
 
     fun isConnected(): Boolean = isConnected.get()
 
+    fun isConnectingOrConnected(): Boolean = isConnected.get() || isConnecting.get()
+
     fun connectAsync(wsUrl: String) {
-        disconnect("reconnect")
-        isClosing.set(false)
+        val mySessionId = activeSessionId.incrementAndGet()
+        isConnected.set(false)
+        isConnecting.set(true)
+        output = null
+        runCatching { socket?.close() }
+        socket = null
+        readerThread?.interrupt()
 
         val thread = Thread({
             var sock: Socket? = null
@@ -57,38 +66,51 @@ class GlassesWebSocketClient(
 
                 sock = Socket().apply {
                     tcpNoDelay = true
+                    keepAlive = true
                     soTimeout = 10_000
                     connect(InetSocketAddress(host, port), 4_000)
+                }
+                if (activeSessionId.get() != mySessionId) {
+                    runCatching { sock.close() }
+                    return@Thread
                 }
                 socket = sock
                 val bufferedIn = BufferedInputStream(sock.getInputStream())
                 val bufferedOut = BufferedOutputStream(sock.getOutputStream())
                 performClientHandshake(bufferedIn, bufferedOut, host, port, path)
+                if (activeSessionId.get() != mySessionId) {
+                    runCatching { sock.close() }
+                    return@Thread
+                }
                 // Keep socket alive cleanly while streaming; server sends RTT pings every 1s
                 sock.soTimeout = 15_000
 
                 output = bufferedOut
+                isConnecting.set(false)
                 isConnected.set(true)
                 listener.onConnected(wsUrl)
 
                 val dataIn = DataInputStream(bufferedIn)
-                while (!isClosing.get() && !sock.isClosed) {
+                while (activeSessionId.get() == mySessionId && !sock.isClosed) {
                     readServerFrame(dataIn)
                 }
-                if (!isClosing.get()) {
+                if (activeSessionId.get() == mySessionId) {
                     listener.onDisconnected("Server closed connection")
                 }
             } catch (e: Exception) {
-                if (!isClosing.get()) {
+                if (activeSessionId.get() == mySessionId) {
                     listener.onDisconnected(e.message ?: "Connection lost")
                 }
             } finally {
-                isConnected.set(false)
-                output = null
                 runCatching { sock?.close() }
-                if (socket === sock) socket = null
+                if (activeSessionId.get() == mySessionId) {
+                    isConnected.set(false)
+                    isConnecting.set(false)
+                    output = null
+                    if (socket === sock) socket = null
+                }
             }
-        }, "GlassesWsClient-$wsUrl")
+        }, "GlassesWsClient-$mySessionId-$wsUrl")
         thread.isDaemon = true
         readerThread = thread
         thread.start()
@@ -100,11 +122,17 @@ class GlassesWebSocketClient(
         return sendMaskedFrame(OPCODE_BINARY, payload)
     }
 
+    fun sendTextMessage(text: String): Boolean {
+        if (!isConnected.get() || text.isEmpty()) return false
+        return sendMaskedFrame(OPCODE_TEXT, text.toByteArray(Charsets.UTF_8))
+    }
+
     fun nextSeq(): Int = sendSeq.incrementAndGet()
 
     fun disconnect(reason: String = "stopped") {
-        isClosing.set(true)
+        activeSessionId.incrementAndGet()
         isConnected.set(false)
+        isConnecting.set(false)
         output = null
         runCatching { socket?.close() }
         socket = null
@@ -237,6 +265,11 @@ class GlassesWebSocketClient(
             }
             true
         } catch (_: Exception) {
+            // Broken pipe / reset: close socket promptly so readerThread unblocks and triggers reconnect
+            val broken = socket
+            if (broken != null && output === out) {
+                runCatching { broken.close() }
+            }
             false
         }
     }

@@ -2,6 +2,7 @@ package com.victoragbara.imno_glasses_streamer
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -16,6 +17,7 @@ import java.security.MessageDigest
 import java.util.Base64
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 class GlassesStreamerProtocolTest {
@@ -171,5 +173,224 @@ class GlassesStreamerProtocolTest {
             client.disconnect()
             serverSocket.close()
         }
+    }
+
+    @Test
+    fun rapidReconnectDoesNotLetSupersededReaderTearDownNewSession() {
+        val connectCount = AtomicInteger(0)
+        val disconnectCount = AtomicInteger(0)
+        val firstConnected = CountDownLatch(1)
+        val secondConnected = CountDownLatch(1)
+
+        val serverSocket = ServerSocket(0)
+        val port = serverSocket.localPort
+        val acceptedSockets = java.util.Collections.synchronizedList(mutableListOf<java.net.Socket>())
+        val acceptThread = Thread {
+            repeat(2) {
+                runCatching {
+                    val sock = serverSocket.accept()
+                    acceptedSockets.add(sock)
+                    val binIn = BufferedInputStream(sock.getInputStream())
+                    val out = BufferedOutputStream(sock.getOutputStream())
+                    var wsKey = ""
+                    val line = StringBuilder()
+                    while (true) {
+                        val b = binIn.read()
+                        if (b == -1) break
+                        val c = b.toChar()
+                        if (c == '\n') {
+                            val s = line.toString().trim()
+                            line.clear()
+                            if (s.isEmpty()) break
+                            if (s.lowercase().startsWith("sec-websocket-key:")) {
+                                wsKey = s.substringAfter(':').trim()
+                            }
+                        } else if (c != '\r') {
+                            line.append(c)
+                        }
+                    }
+                    val accept = Base64.getEncoder().encodeToString(
+                        MessageDigest.getInstance("SHA-1")
+                            .digest((wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toByteArray())
+                    )
+                    out.write(
+                        ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n")
+                            .toByteArray(Charsets.US_ASCII)
+                    )
+                    out.flush()
+                }
+            }
+        }
+        acceptThread.isDaemon = true
+        acceptThread.start()
+
+        val client = GlassesWebSocketClient(object : GlassesWebSocketClient.Listener {
+            override fun onConnected(wsUrl: String) {
+                val n = connectCount.incrementAndGet()
+                if (n == 1) firstConnected.countDown()
+                if (n == 2) secondConnected.countDown()
+            }
+            override fun onHudTextMessage(text: String) = Unit
+            override fun onDisconnected(reason: String) {
+                disconnectCount.incrementAndGet()
+            }
+        })
+
+        try {
+            client.connectAsync("ws://127.0.0.1:$port/ingest")
+            assertTrue("First session failed to connect", firstConnected.await(3, TimeUnit.SECONDS))
+
+            // Immediately supersede with a second connectAsync while first reader thread is active
+            client.connectAsync("ws://127.0.0.1:$port/ingest")
+            assertTrue("Second session failed to connect", secondConnected.await(3, TimeUnit.SECONDS))
+            Thread.sleep(200)
+
+            assertTrue("New session must remain connected after superseded reader exits", client.isConnected())
+            assertEquals("Superseded session must not fire onDisconnected for new session", 0, disconnectCount.get())
+        } finally {
+            client.disconnect()
+            acceptedSockets.forEach { runCatching { it.close() } }
+            serverSocket.close()
+        }
+    }
+
+    @Test
+    fun verifyHttpDiscoverReadsContentLengthWithoutWaitingForEof() {
+        val serverSocket = ServerSocket(0)
+        val port = serverSocket.localPort
+        val keepOpenLatch = CountDownLatch(1)
+        val serverThread = Thread {
+            runCatching {
+                serverSocket.accept().use { sock ->
+                    val binIn = BufferedInputStream(sock.getInputStream())
+                    val line = StringBuilder()
+                    while (true) {
+                        val b = binIn.read()
+                        if (b == -1) break
+                        if (b.toChar() == '\n') {
+                            if (line.toString().trim().isEmpty()) break
+                            line.clear()
+                        } else if (b.toChar() != '\r') {
+                            line.append(b.toChar())
+                        }
+                    }
+                    val body = """{"service":"imno-glasses-receiver","wsPort":$port,"wsPath":"/ingest"}"""
+                    val resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n$body"
+                    sock.getOutputStream().write(resp.toByteArray(Charsets.US_ASCII))
+                    sock.getOutputStream().flush()
+                    // Hold socket open intentionally longer than verifyHttpDiscover timeout
+                    keepOpenLatch.await(3, TimeUnit.SECONDS)
+                }
+            }
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+
+        try {
+            val start = System.currentTimeMillis()
+            val url = PhoneReceiverFinder.verifyHttpDiscover("127.0.0.1", port, timeoutMs = 800)
+            val elapsed = System.currentTimeMillis() - start
+            assertEquals("ws://127.0.0.1:$port/ingest", url)
+            assertTrue("Expected fast Content-Length read without EOF stall, took ${elapsed}ms", elapsed < 600)
+        } finally {
+            keepOpenLatch.countDown()
+            serverSocket.close()
+        }
+    }
+
+    @Test
+    fun subnetFilterSkipsStaleForeignCachedHost() {
+        val wifiIface = PhoneReceiverFinder.LocalIface(
+            name = "wlan0",
+            ip = "192.168.1.141",
+            prefixLength = 24,
+            broadcastIp = "192.168.1.255"
+        )
+        assertTrue(PhoneReceiverFinder.isHostInLocalSubnets("192.168.1.167", listOf(wifiIface)))
+        assertFalse(PhoneReceiverFinder.isHostInLocalSubnets("192.168.175.94", listOf(wifiIface)))
+    }
+
+    @Test
+    fun parsesGlassesMeshStatusAndVerifyLoopbackMeshDiscovery() {
+        val raw = """{"backendState":"Running","tailscaleIp":"100.64.0.2","hostname":"imno-glasses","resolvedPeer":"100.64.0.1","peerOnline":true,"peerRelay":"ord","transportMode":"DERP_HTTPS_RELAY(ord)","localProxyPort":18090,"bytesForwarded":8192}"""
+        val st = GlassesMeshManager.parseStatusJson(raw, enabled = true, processAlive = true)
+        assertNotNull(st)
+        assertTrue(st!!.isOnline)
+        assertEquals(18090, st.localProxyPort)
+        assertEquals("🌐 DERP 100.64.0.2", st.shortBadge())
+
+        // Verify local loopback proxy discovery resolves rewritten ws://127.0.0.1:<proxyPort>/ingest
+        val proxyServer = ServerSocket(0)
+        val proxyPort = proxyServer.localPort
+        val t = Thread {
+            runCatching {
+                proxyServer.accept().use { sock ->
+                    val binIn = BufferedInputStream(sock.getInputStream())
+                    val line = StringBuilder()
+                    while (true) {
+                        val b = binIn.read()
+                        if (b == -1) break
+                        if (b.toChar() == '\n') {
+                            if (line.toString().trim().isEmpty()) break
+                            line.clear()
+                        } else if (b.toChar() != '\r') {
+                            line.append(b.toChar())
+                        }
+                    }
+                    val body = """{"service":"imno-glasses-receiver","wsPort":$proxyPort,"wsPath":"/ingest"}"""
+                    val resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n$body"
+                    sock.getOutputStream().write(resp.toByteArray(Charsets.US_ASCII))
+                    sock.getOutputStream().flush()
+                }
+            }
+        }
+        t.isDaemon = true
+        t.start()
+        try {
+            val url = PhoneReceiverFinder.verifyHttpDiscover("127.0.0.1", proxyPort, timeoutMs = 1000)
+            assertEquals("ws://127.0.0.1:$proxyPort/ingest", url)
+        } finally {
+            proxyServer.close()
+        }
+    }
+
+    @Test
+    fun bluetoothBridgeRewritesDiscoverPortAndUpdatesContentLength() {
+        val body = """{"service":"imno-glasses-receiver","wsPort":8080,"wsPath":"/ingest"}"""
+        val rawResp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n$body"
+        val rawBytes = rawResp.toByteArray(Charsets.ISO_8859_1)
+
+        val rewrittenBytes = BluetoothWsBridgeClient.rewriteDiscoverPortInBytes(rawBytes, rawBytes.size, 18095)
+        val rewritten = String(rewrittenBytes, Charsets.ISO_8859_1)
+        val sep = rewritten.indexOf("\r\n\r\n")
+        assertTrue(sep > 0)
+        val headers = rewritten.substring(0, sep)
+        val newBody = rewritten.substring(sep + 4)
+
+        assertTrue(newBody.contains(""""wsPort":18095"""))
+        assertTrue(headers.contains("Content-Length: ${newBody.length}"))
+        assertEquals(
+            "ws://127.0.0.1:18095/ingest",
+            PhoneReceiverFinder.parseHttpDiscoverResponse(newBody, "127.0.0.1", 18095)
+        )
+    }
+
+    @Test
+    fun wifiDirectSsidNormalizationHandlesQuotedAndRawNames() {
+        assertEquals("DIRECT-IM-IMNO", WifiDirectMeshClient.normalizeSsid("\"DIRECT-IM-IMNO\""))
+        assertEquals("DIRECT-IM-IMNO", WifiDirectMeshClient.normalizeSsid(" DIRECT-IM-IMNO "))
+        assertEquals("", WifiDirectMeshClient.normalizeSsid(null))
+    }
+
+    @Test
+    fun publicRelayChannelHashAndMqttPublishMatchReceiverProtocol() {
+        val hash = PublicRelayWsBridgeClient.deriveChannelHash(PublicRelayWsBridgeClient.DEFAULT_ROOM_CODE)
+        assertEquals(16, hash.length)
+        val topic = "imno/v1/$hash/s2c"
+        val frame = PublicRelayWsBridgeClient.buildControlFrame(2, 99, 1, "ws-frame".toByteArray())
+        val pkt = PublicRelayWsBridgeClient.buildMqttPublish(topic, frame, retain = false)
+        val parsed = PublicRelayWsBridgeClient.parseMqttPublish(pkt[0], pkt.copyOfRange(2, pkt.size))
+        assertEquals(topic, parsed?.first)
+        assertEquals(frame.size, parsed?.second?.size)
     }
 }

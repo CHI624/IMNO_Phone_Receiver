@@ -15,6 +15,7 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -91,9 +92,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnFindGlasses: Button
     private lateinit var btnConnectGlasses: Button
     private lateinit var btnCopyGlassesUrl: Button
+    private lateinit var btnMeshVpn: Button
 
     // Embedded WebSocket Ingest Server & Dynamic Network Discovery for Smart Glasses
     private var glassesWsServer: GlassesWebSocketServer? = null
+    private var meshVpnManager: MeshVpnManager? = null
+    private var bluetoothBridgeServer: BluetoothWsBridgeServer? = null
+    private var wifiDirectMeshServer: WifiDirectMeshServer? = null
+    private var publicRelayServer: PublicRelayWsBridgeServer? = null
+    private var nearbyPermRequestedThisSession: Boolean = false
     private lateinit var networkDiscovery: GlassesNetworkDiscovery
     private val abrController = AdaptiveBitrateController()
     @Volatile private var lastThumbWaypointId: String? = null
@@ -170,6 +177,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnTrialSetup: Button
     private lateinit var partCLogger: PartCTraceLogger
     @Volatile private var lastGlassesFrameArrivalNs: Long = 0L
+    @Volatile private var latestGlassesYawDeg: Float? = null
+    @Volatile private var latestGlassesYawTimeMs: Long = 0L
+
+    private fun currentFreshGlassesYawDeg(): Float? {
+        if (videoSourceMode != VideoSourceMode.GLASSES_WEBSOCKET) return null
+        val yaw = latestGlassesYawDeg ?: return null
+        val ageMs = System.currentTimeMillis() - latestGlassesYawTimeMs
+        return if (ageMs in 0L..2_500L) yaw else null
+    }
 
     private val trialTickerRunnable = object : Runnable {
         override fun run() {
@@ -220,6 +236,17 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+    private val nearbyMeshPermissionsLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { _ ->
+            if (bluetoothBridgeServer?.hasBluetoothPermission() == true) {
+                bluetoothBridgeServer?.start(activeWsPort())
+            }
+            if (wifiDirectMeshServer?.hasRequiredPermission() == true) {
+                wifiDirectMeshServer?.start()
+            }
+            updateGlassesUrlDisplay(networkDiscovery.snapshotNow())
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -234,6 +261,8 @@ class MainActivity : AppCompatActivity() {
         initializeDefaultRoute()
         initNetworkDiscovery()
         initGlassesWebSocketServer()
+        initMeshVpnManager(intent)
+        initZeroConfigMeshTransports(intent)
         setupClickListeners()
 
         // Start in live Glasses WebSocket ingest mode (listening on ws://<ip>:8080/ingest)
@@ -269,6 +298,7 @@ class MainActivity : AppCompatActivity() {
         btnFindGlasses = findViewById(R.id.btnFindGlasses)
         btnConnectGlasses = findViewById(R.id.btnConnectGlasses)
         btnCopyGlassesUrl = findViewById(R.id.btnCopyGlassesUrl)
+        btnMeshVpn = findViewById(R.id.btnMeshVpn)
 
         btnModeStream = findViewById(R.id.btnModeStream)
         btnModeRecord = findViewById(R.id.btnModeRecord)
@@ -368,6 +398,10 @@ class MainActivity : AppCompatActivity() {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             clipboard.setPrimaryClip(ClipData.newPlainText("Glasses Ingest URL", rawUrl))
             Toast.makeText(this, "Copied $rawUrl to clipboard", Toast.LENGTH_SHORT).show()
+        }
+
+        btnMeshVpn.setOnClickListener {
+            showMeshVpnDialog()
         }
 
         // Mode Switching
@@ -913,20 +947,28 @@ class MainActivity : AppCompatActivity() {
                             } else {
                                 0f
                             }
+                            val isFeaturelessWall =
+                                extraction.metrics.edgeSharpness < VisualPlaceLocalizer.BLANK_WALL_MAX_SHARPNESS &&
+                                    extraction.metrics.contrastStd < VisualPlaceLocalizer.BLANK_WALL_MAX_CONTRAST
                             if (lastWp == null ||
                                 (elapsedSinceLast >= currentConfig.autoCaptureRecordIntervalMs &&
-                                    simToLast < currentConfig.autoCaptureMaxSimilarity)
+                                    simToLast < currentConfig.autoCaptureMaxSimilarity &&
+                                    (!isFeaturelessWall || elapsedSinceLast >= 4_000L))
                             ) {
                                 lastAutoCaptureTimeMs = System.currentTimeMillis()
-                                val inferredTurnOffset = if (lastWp != null) {
-                                    VisualPlaceEmbeddingExtractor.estimateHorizontalTurnOffset(
+                                val liveYaw = currentFreshGlassesYawDeg()
+                                val inferredDir = if (lastWp != null && liveYaw != null && lastWp.headingYawDeg != null) {
+                                    val deltaYaw = VisualPlaceLocalizer.normalizeAngleDeg(liveYaw - lastWp.headingYawDeg)
+                                    VisualPlaceLocalizer.directionFromTurnAngleDeg(deltaYaw, prevDirection = null)
+                                } else if (lastWp != null) {
+                                    val inferredTurnOffset = VisualPlaceEmbeddingExtractor.estimateHorizontalTurnOffset(
                                         fromEmb = lastWp.embedding,
                                         toEmb = extraction.embedding
                                     )
+                                    VisualPlaceEmbeddingExtractor.inferDirectionFromOffset(inferredTurnOffset)
                                 } else {
-                                    0f
+                                    NavigationDirection.FORWARD
                                 }
-                                val inferredDir = VisualPlaceEmbeddingExtractor.inferDirectionFromOffset(inferredTurnOffset)
 
                                 val effectiveDir = if (manualDirectionOverrideRemaining > 0) {
                                     manualDirectionOverrideRemaining--
@@ -938,7 +980,8 @@ class MainActivity : AppCompatActivity() {
                                     currentDirection
                                 } else {
                                     // If camera rotated into a turn between lastWp and this frame,
-                                    // also tag lastWp (the corner entry point) with the turn direction.
+                                    // tag lastWp (the corner entry point) with the turn direction,
+                                    // while this post-turn frame defaults to FORWARD along the new hall.
                                     if (inferredDir != NavigationDirection.FORWARD &&
                                         lastWp != null &&
                                         lastWp.direction == NavigationDirection.FORWARD &&
@@ -950,14 +993,15 @@ class MainActivity : AppCompatActivity() {
                                             label = "WP ${lastIdx + 1}: ${inferredDir.shortLabel}"
                                         )
                                     }
-                                    inferredDir
+                                    NavigationDirection.FORWARD
                                 }
 
                                 val newWp = appendWaypointToRoute(
                                     route = currentRoute,
                                     bitmap = frameBitmap,
                                     extraction = extraction,
-                                    direction = effectiveDir
+                                    direction = effectiveDir,
+                                    headingYawDeg = liveYaw
                                 )
                                 val thumbBmp = routeRepository.loadWaypointThumbnail(newWp.imagePath)
                                 runOnUiThread {
@@ -975,7 +1019,13 @@ class MainActivity : AppCompatActivity() {
 
                     NavigationAppMode.NAVIGATE_ROUTE -> {
                         if (currentRoute != null && currentRoute.waypoints.isNotEmpty()) {
-                            val locResult = localizer.localize(currentRoute, extraction, currentConfig)
+                            val liveYaw = currentFreshGlassesYawDeg()
+                            val locResult = localizer.localize(
+                                route = currentRoute,
+                                extraction = extraction,
+                                config = currentConfig,
+                                liveYawDeg = liveYaw
+                            )
                             val e2eLatencyMs = (System.nanoTime() - e2eOriginNs) / 1_000_000.0
                             evaluator.recordLiveStep(
                                 routeId = currentRoute.id,
@@ -1005,23 +1055,41 @@ class MainActivity : AppCompatActivity() {
                                     navigationHudView.matchedReferenceBitmap = matchedThumb
                                 }
                                 val confPct = (locResult.smoothedSimilarity * 100f).toInt()
+                                val remainingWps = (currentRoute.waypoints.size - 1 - locResult.matchedIndex).coerceAtLeast(0)
+                                val approxDistanceMeters = remainingWps * 2.5
+                                val capMs = if (latestGlassesTimestampNs in 1_000_000_000_000L..9_999_999_999_999L) {
+                                    latestGlassesTimestampNs
+                                } else {
+                                    System.currentTimeMillis()
+                                }
+                                val wpProgress = "${locResult.matchedIndex + 1}/${currentRoute.waypoints.size}"
+                                val nextLabel = locResult.nextDirection?.let { "${it.symbol} ${it.shortLabel}" }
                                 val statusMsg = if (locResult.isConfident) {
-                                    val remainingWps = (currentRoute.waypoints.size - 1 - locResult.matchedIndex).coerceAtLeast(0)
-                                    val approxDistanceMeters = remainingWps * 2.5
-                                    val capMs = if (latestGlassesTimestampNs in 1_000_000_000_000L..9_999_999_999_999L) {
-                                        latestGlassesTimestampNs
-                                    } else {
-                                        System.currentTimeMillis()
-                                    }
                                     glassesWsServer?.sendNavigationUpdate(
                                         directionText = "${locResult.recommendedDirection.symbol} ${locResult.recommendedDirection.displayLabel}",
                                         distanceMeters = approxDistanceMeters,
                                         captureTimeMs = capMs,
-                                        seq = latestGlassesSeq
+                                        seq = latestGlassesSeq,
+                                        directionCode = locResult.recommendedDirection.name,
+                                        nextDirectionText = nextLabel,
+                                        confidencePct = confPct,
+                                        waypointProgress = wpProgress,
+                                        lowConfidence = false
                                     )
                                     "Navigating: ${locResult.recommendedDirection.symbol} ${locResult.recommendedDirection.displayLabel} " +
-                                        "• WP ${locResult.matchedIndex + 1}/${currentRoute.waypoints.size} ($confPct%, ${String.format(Locale.US, "%.1fms", locResult.inferenceLatencyMs)})"
+                                        "• WP $wpProgress ($confPct%, ${String.format(Locale.US, "%.1fms", locResult.inferenceLatencyMs)})"
                                 } else {
+                                    glassesWsServer?.sendNavigationUpdate(
+                                        directionText = "⚠️ Align Camera",
+                                        distanceMeters = approxDistanceMeters,
+                                        captureTimeMs = capMs,
+                                        seq = latestGlassesSeq,
+                                        directionCode = locResult.recommendedDirection.name,
+                                        nextDirectionText = nextLabel,
+                                        confidencePct = confPct,
+                                        waypointProgress = wpProgress,
+                                        lowConfidence = true
+                                    )
                                     "Low Confidence ($confPct% < ${(currentConfig.similarityThreshold * 100).toInt()}%) — Align with route"
                                 }
                                 setStatus(statusMsg)
@@ -1062,7 +1130,7 @@ class MainActivity : AppCompatActivity() {
                 mode = route.embeddingMode,
                 illuminationNormalization = config.illuminationNormalization
             )
-            val wp = appendWaypointToRoute(route, bmp, extraction, direction)
+            val wp = appendWaypointToRoute(route, bmp, extraction, direction, currentFreshGlassesYawDeg())
             val thumbBmp = routeRepository.loadWaypointThumbnail(wp.imagePath)
             runOnUiThread {
                 navigationHudView.activeRoute = route
@@ -1085,7 +1153,8 @@ class MainActivity : AppCompatActivity() {
         route: NavigationRoute,
         bitmap: Bitmap,
         extraction: VisualPlaceEmbeddingExtractor.ExtractionOutput,
-        direction: NavigationDirection
+        direction: NavigationDirection,
+        headingYawDeg: Float? = null
     ): RouteWaypoint {
         val newIdx = route.waypoints.size
         val thumbPath = routeRepository.saveWaypointThumbnail(route.id, newIdx, bitmap)
@@ -1098,7 +1167,8 @@ class MainActivity : AppCompatActivity() {
             embedding = extraction.embedding,
             imagePath = thumbPath,
             referenceBrightness = extraction.metrics.meanBrightness,
-            referenceEdgeDensity = extraction.metrics.edgeSharpness
+            referenceEdgeDensity = extraction.metrics.edgeSharpness,
+            headingYawDeg = headingYawDeg
         )
         route.waypoints.add(wp)
         routeRepository.saveRoute(route)
@@ -1373,12 +1443,36 @@ class MainActivity : AppCompatActivity() {
         startActivity(Intent.createChooser(sendIntent, "Export VPR Evaluation Report"))
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val p2pChanged = wifiDirectMeshServer?.applyIntentOverrides(intent) == true
+        val mgr = meshVpnManager
+        if (mgr != null && mgr.applyIntentOverrides(intent)) {
+            mgr.syncWithConfig(activeWsPort())
+            updateGlassesUrlDisplay(networkDiscovery.snapshotNow())
+        } else if (p2pChanged) {
+            updateGlassesUrlDisplay(networkDiscovery.snapshotNow())
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         ensureGlassesWebSocketServerRunning()
         val wsPort = glassesWsServer?.localPort() ?: GlassesWebSocketServer.DEFAULT_PORT
         networkDiscovery.start(wsPort)
+        bluetoothBridgeServer?.let { bt ->
+            bt.updateLocalTargetPort(wsPort)
+            if (bt.hasBluetoothPermission()) {
+                bt.start(wsPort)
+            }
+        }
+        wifiDirectMeshServer?.let { p2p ->
+            if (p2p.isEnabled() && p2p.hasRequiredPermission()) {
+                p2p.start()
+            }
+        }
         val snapshot = networkDiscovery.snapshotNow()
         clearStaleGlassesTargetIfNeeded(snapshot)
         updateGlassesUrlDisplay(snapshot)
@@ -1432,10 +1526,26 @@ class MainActivity : AppCompatActivity() {
             if (sharedWsServer === server) {
                 sharedWsServer = null
             }
+            meshVpnManager?.stop()
+            sharedMeshManager = null
+            bluetoothBridgeServer?.stop()
+            sharedBtBridge = null
+            wifiDirectMeshServer?.stop()
+            sharedWifiDirectServer = null
+            publicRelayServer?.stop()
+            sharedPublicRelayServer = null
         } else {
             server?.setListener(NOOP_WS_LISTENER)
+            meshVpnManager?.setListener(null)
+            bluetoothBridgeServer?.setListener(null)
+            wifiDirectMeshServer?.setListener(null)
+            publicRelayServer?.setListener(null)
         }
         glassesWsServer = null
+        meshVpnManager = null
+        bluetoothBridgeServer = null
+        wifiDirectMeshServer = null
+        publicRelayServer = null
         aiExecutor.shutdownNow()
         super.onDestroy()
     }
@@ -1696,24 +1806,43 @@ class MainActivity : AppCompatActivity() {
         val listener = object : GlassesWebSocketServer.Listener {
             override fun onServerStarted(port: Int) {
                 networkDiscovery.updateWsPort(port)
+                meshVpnManager?.updateLocalTargetPort(port)
+                bluetoothBridgeServer?.updateLocalTargetPort(port)
+                publicRelayServer?.updateLocalTargetPort(port)
                 runOnUiThread {
                     updateGlassesUrlDisplay(networkDiscovery.snapshotNow())
                 }
             }
 
             override fun onClientConnected(clientAddress: String) {
-                lastDetectedPeerIp = clientAddress
-                partCLogger.updateActiveContext(peerIp = clientAddress)
-                partCLogger.recordStreamEvent("WS_CONNECTED", clientAddress)
+                val btState = bluetoothBridgeServer?.latestState()
+                val meshState = meshVpnManager?.latestStatus()
+                val relayState = publicRelayServer?.latestState()
+                val displayPeer = when {
+                    clientAddress == "127.0.0.1" && (relayState?.activeStreams ?: 0) > 0 ->
+                        "PublicRelay (${relayState?.brokerLabel?.ifBlank { "WSS" } ?: "WSS"})"
+                    clientAddress == "127.0.0.1" && (btState?.activeStreams ?: 0) > 0 ->
+                        "Bluetooth (${btState?.activePeerName?.ifBlank { "Glasses" } ?: "Glasses"})"
+                    clientAddress == "127.0.0.1" && (meshState?.isOnline == true) ->
+                        "MeshVPN (${meshState.resolvedPeer.ifBlank { "tailnet" }})"
+                    else -> clientAddress
+                }
+                if (clientAddress != "127.0.0.1") {
+                    lastDetectedPeerIp = clientAddress
+                }
+                partCLogger.updateActiveContext(peerIp = displayPeer)
+                partCLogger.recordStreamEvent("WS_CONNECTED", displayPeer)
                 abrController.reset()
                 abrController.setEnabled(navConfig.adaptiveBitrateEnabled)
                 glassesWsServer?.sendStreamControl(abrController.currentProfile())
                 runOnUiThread {
                     stopDiscovery()
                     progressBar.isVisible = false
-                    updateGlassesTargetSlot(clientAddress, forceOverwrite = true)
-                    setStatus("Glasses connected from $clientAddress! Receiving camera stream…")
-                    Toast.makeText(this@MainActivity, "Glasses connected from $clientAddress", Toast.LENGTH_SHORT).show()
+                    if (clientAddress != "127.0.0.1") {
+                        updateGlassesTargetSlot(clientAddress, forceOverwrite = true)
+                    }
+                    setStatus("Glasses connected via $displayPeer! Receiving camera stream…")
+                    Toast.makeText(this@MainActivity, "Glasses connected via $displayPeer", Toast.LENGTH_SHORT).show()
                     if (videoSourceMode != VideoSourceMode.GLASSES_WEBSOCKET &&
                         videoSourceMode != VideoSourceMode.LOCAL_CAMERA &&
                         videoSourceMode != VideoSourceMode.DEMO_FEED
@@ -1798,7 +1927,10 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onTextReceived(text: String) {
-                // Smart glasses telemetry or diagnostic text
+                GlassesWebSocketServer.parseImuTelemetryJson(text)?.let { (yawDeg, _) ->
+                    latestGlassesYawDeg = yawDeg
+                    latestGlassesYawTimeMs = System.currentTimeMillis()
+                }
             }
 
             override fun onServerError(error: Throwable) {
@@ -1847,17 +1979,289 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateGlassesUrlDisplay(snapshot: GlassesNetworkDiscovery.LocalNetworkSnapshot) {
+        if (!::btnMeshVpn.isInitialized || !::tvGlassesWsUrl.isInitialized) return
         val wsUrl = formatIngestUrl(snapshot)
+        val meshStatus = meshVpnManager?.latestStatus()
+        val btState = bluetoothBridgeServer?.latestState()
+        val p2pState = wifiDirectMeshServer?.latestState()
+        val relayState = publicRelayServer?.latestState()
+        val meshSuffix = if (meshStatus != null && meshStatus.enabled) {
+            " • ${meshStatus.shortBadge()}"
+        } else {
+            ""
+        }
+        val relaySuffix = when {
+            relayState == null || !relayState.enabled -> ""
+            relayState.activeStreams > 0 -> " • ☁️ Relay(Live)"
+            relayState.connectedToBroker -> " • ☁️ Relay"
+            else -> ""
+        }
+        val p2pSuffix = if (p2pState != null && p2pState.enabled) {
+            " • ${p2pState.shortBadge()}"
+        } else {
+            ""
+        }
+        val btSuffix = when {
+            btState == null -> ""
+            btState.activeStreams > 0 -> " • 🔵 BT(${btState.activePeerName.ifBlank { "Live" }})"
+            btState.listening -> " • 🔵 BT"
+            else -> ""
+        }
+        btnMeshVpn.text = when {
+            relayState?.activeStreams ?: 0 > 0 -> "☁️ Live"
+            meshStatus?.isOnline == true -> "🌐 ON"
+            relayState?.connectedToBroker == true -> "☁️ Relay"
+            p2pState?.active == true -> "📡 P2P"
+            btState?.activeStreams ?: 0 > 0 -> "🔵 BT"
+            else -> "🌐 Mesh"
+        }
         tvGlassesWsUrl.text = if (wsUrl != null) {
             val tag = if (snapshot.preferredRole == GlassesNetworkDiscovery.InterfaceRole.HOTSPOT) {
-                " [Hotspot]"
+                " [Hotspot/P2P]"
             } else {
                 ""
             }
-            "$wsUrl$tag"
+            "$wsUrl$tag$relaySuffix$p2pSuffix$btSuffix$meshSuffix"
+        } else if (meshStatus?.isOnline == true) {
+            "ws://${meshStatus.tailscaleIp}:8080/ingest [CloudMesh]$relaySuffix$p2pSuffix"
+        } else if (relayState?.connectedToBroker == true) {
+            "☁️ Zero-Login Public Wi-Fi Relay Ready (${relayState.brokerLabel})$p2pSuffix$btSuffix"
+        } else if (p2pState?.active == true) {
+            "ws://${p2pState.ownerIp.ifBlank { WifiDirectMeshServer.GROUP_OWNER_IP }}:${activeWsPort()}/ingest [Wi-Fi Direct]$btSuffix"
+        } else if (btState?.listening == true) {
+            "🔵 Bluetooth Public-Wi-Fi Bridge Ready$meshSuffix"
         } else {
-            "Turn on Hotspot or Wi-Fi…"
+            "Turn on Wi-Fi, Hotspot, or Bluetooth…$relaySuffix$p2pSuffix$btSuffix$meshSuffix"
         }
+    }
+
+    private fun initZeroConfigMeshTransports(startIntent: Intent?) {
+        val p2p = sharedWifiDirectServer ?: WifiDirectMeshServer(applicationContext).also {
+            sharedWifiDirectServer = it
+        }
+        wifiDirectMeshServer = p2p
+        p2p.applyIntentOverrides(startIntent)
+        p2p.setListener(object : WifiDirectMeshServer.Listener {
+            override fun onDirectMeshStateChanged(state: WifiDirectMeshServer.DirectMeshState) {
+                if (state.active) {
+                    networkDiscovery.refreshAndBroadcast(lastDetectedPeerIp)
+                }
+                runOnUiThread {
+                    updateGlassesUrlDisplay(networkDiscovery.snapshotNow())
+                }
+            }
+        })
+
+        val bridge = sharedBtBridge ?: BluetoothWsBridgeServer(applicationContext).also {
+            sharedBtBridge = it
+        }
+        bluetoothBridgeServer = bridge
+        bridge.setListener(object : BluetoothWsBridgeServer.Listener {
+            override fun onBluetoothBridgeStateChanged(state: BluetoothWsBridgeServer.BridgeState) {
+                runOnUiThread {
+                    updateGlassesUrlDisplay(networkDiscovery.snapshotNow())
+                }
+            }
+        })
+
+        if (p2p.isEnabled() && p2p.hasRequiredPermission()) {
+            p2p.start()
+        }
+        if (bridge.hasBluetoothPermission()) {
+            bridge.start(activeWsPort())
+        }
+
+        val relay = sharedPublicRelayServer ?: PublicRelayWsBridgeServer(applicationContext).also {
+            sharedPublicRelayServer = it
+        }
+        publicRelayServer = relay
+        relay.setListener(object : PublicRelayWsBridgeServer.Listener {
+            override fun onPublicRelayStateChanged(state: PublicRelayWsBridgeServer.RelayState) {
+                runOnUiThread {
+                    updateGlassesUrlDisplay(networkDiscovery.snapshotNow())
+                }
+            }
+        })
+        if (relay.isEnabled()) {
+            relay.start(activeWsPort())
+        }
+
+        if (!nearbyPermRequestedThisSession) {
+            nearbyPermRequestedThisSession = true
+            requestNearbyMeshPermissionsIfNeeded()
+        }
+    }
+
+    private fun requestNearbyMeshPermissionsIfNeeded(): Boolean {
+        val needed = mutableListOf<String>()
+        val p2p = wifiDirectMeshServer
+        if (p2p != null && p2p.isEnabled() && !p2p.hasRequiredPermission()) {
+            needed.add(p2p.requiredPermissionName())
+        }
+        val bt = bluetoothBridgeServer
+        if (bt != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !bt.hasBluetoothPermission()) {
+            needed.add(Manifest.permission.BLUETOOTH_CONNECT)
+        }
+        if (needed.isEmpty()) return false
+        runCatching {
+            nearbyMeshPermissionsLauncher.launch(needed.distinct().toTypedArray())
+        }
+        return true
+    }
+
+    private fun initMeshVpnManager(startIntent: Intent?) {
+        val mgr = sharedMeshManager ?: MeshVpnManager(applicationContext).also {
+            sharedMeshManager = it
+        }
+        meshVpnManager = mgr
+        val overridden = mgr.applyIntentOverrides(startIntent)
+        mgr.setListener(object : MeshVpnManager.Listener {
+            override fun onMeshStatusChanged(status: MeshVpnManager.MeshStatus) {
+                runOnUiThread {
+                    updateGlassesUrlDisplay(networkDiscovery.snapshotNow())
+                }
+            }
+        })
+        if (overridden || !mgr.latestStatus().processAlive) {
+            mgr.syncWithConfig(activeWsPort())
+        }
+    }
+
+    private fun showMeshVpnDialog() {
+        val mgr = meshVpnManager ?: return
+        val cfg = mgr.loadConfig()
+        val st = mgr.latestStatus()
+        val p2p = wifiDirectMeshServer
+        val p2pSt = p2p?.latestState()
+        val btSt = bluetoothBridgeServer?.latestState()
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(44, 28, 44, 16)
+        }
+        val statusView = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.rgb(180, 235, 255))
+            text = buildString {
+                appendLine("📡 Zero-Config Wi-Fi Direct Mesh: ${p2pSt?.statusText ?: "Idle"}")
+                if (p2pSt?.active == true) {
+                    appendLine("   Group: ${p2pSt.ssid} • IP: ${p2pSt.ownerIp} • Clients: ${p2pSt.clientCount}")
+                }
+                appendLine("   Works on public Wi-Fi (attwifi / PAL3.0 / eduroam) with NO account, NO auth key, and NO control URL.")
+                appendLine("🔵 Bluetooth Backup Bridge: ${btSt?.statusText ?: "Idle"} (${(btSt?.bytesForwarded ?: 0L) / 1024} KB)")
+                if (st.enabled) {
+                    appendLine()
+                    appendLine("🌐 Optional Cloud Relay (Tailscale): ${st.backendState}")
+                    if (st.tailscaleIp.isNotBlank()) {
+                        appendLine("   Mesh IP: ${st.tailscaleIp} • Peer: ${st.resolvedPeer.ifBlank { "waiting…" }} (${st.transportMode.ifBlank { "ready" }})")
+                    }
+                    if (st.authUrl.isNotBlank()) {
+                        appendLine("   Ready for 1-tap Browser Sign-In (no auth key needed).")
+                    }
+                    if (st.lastError.isNotBlank()) append("Notice: ${st.lastError}")
+                }
+            }.trim()
+        }
+
+        val cbWifiDirect = CheckBox(this).apply {
+            text = "Enable Zero-Config Wi-Fi Direct Mesh (Recommended — No Key)"
+            isChecked = p2p?.isEnabled() ?: true
+        }
+        val cbCloudRelay = CheckBox(this).apply {
+            text = "Enable Optional Tailscale Cloud Relay (Browser Sign-In)"
+            isChecked = cfg.enabled
+        }
+
+        // Keep auth key & custom control URL collapsed so users are NEVER required to enter them
+        val advancedContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(16, 8, 0, 0)
+        }
+        val etNodeName = EditText(this).apply {
+            hint = "Phone Node Name (default: imno-phone)"
+            setText(cfg.nodeName)
+            setSingleLine(true)
+        }
+        val etAuthKey = EditText(this).apply {
+            hint = "Optional Pre-Auth Key (leave blank for Browser Sign-In)"
+            setText(cfg.authKey)
+            setSingleLine(true)
+        }
+        val etControlUrl = EditText(this).apply {
+            hint = "Optional Custom Control Server (leave blank for default)"
+            setText(cfg.controlUrl)
+            setSingleLine(true)
+        }
+        advancedContainer.addView(etNodeName)
+        advancedContainer.addView(etAuthKey)
+        advancedContainer.addView(etControlUrl)
+
+        val cbShowAdvanced = CheckBox(this).apply {
+            text = "Advanced: Custom Auth Key / Control URL (Optional)"
+            isChecked = false
+            setOnCheckedChangeListener { _, checked ->
+                advancedContainer.visibility = if (checked) View.VISIBLE else View.GONE
+            }
+        }
+
+        container.addView(statusView)
+        container.addView(cbWifiDirect)
+        container.addView(cbCloudRelay)
+        container.addView(cbShowAdvanced)
+        container.addView(advancedContainer)
+
+        val needsNearbyPerm = (p2p != null && !p2p.hasRequiredPermission()) ||
+            (bluetoothBridgeServer != null && !bluetoothBridgeServer!!.hasBluetoothPermission())
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle("📡 Public Wi-Fi Mesh (Zero-Config)")
+            .setView(ScrollView(this).apply { addView(container) })
+            .setPositiveButton("Save & Apply") { _, _ ->
+                p2p?.setEnabled(cbWifiDirect.isChecked)
+                if (cbWifiDirect.isChecked) {
+                    requestNearbyMeshPermissionsIfNeeded()
+                }
+                mgr.saveConfig(
+                    MeshVpnManager.MeshConfig(
+                        enabled = cbCloudRelay.isChecked,
+                        authKey = etAuthKey.text.toString(),
+                        controlUrl = etControlUrl.text.toString(),
+                        nodeName = etNodeName.text.toString(),
+                        peerName = cfg.peerName
+                    )
+                )
+                mgr.syncWithConfig(activeWsPort())
+                updateGlassesUrlDisplay(networkDiscovery.snapshotNow())
+            }
+            .setNegativeButton("Close", null)
+
+        when {
+            st.authUrl.isNotBlank() -> {
+                builder.setNeutralButton("🔑 Sign in via Browser") { _, _ ->
+                    runCatching {
+                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(st.authUrl)))
+                    }.onFailure {
+                        val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cb.setPrimaryClip(ClipData.newPlainText("Tailscale Login URL", st.authUrl))
+                        Toast.makeText(this, "Copied Tailscale Login URL", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            needsNearbyPerm -> {
+                builder.setNeutralButton("Allow Nearby Devices") { _, _ ->
+                    requestNearbyMeshPermissionsIfNeeded()
+                }
+            }
+            cfg.enabled -> {
+                builder.setNeutralButton("Reset Cloud Node") { _, _ ->
+                    mgr.resetSavedNodeState()
+                    mgr.syncWithConfig(activeWsPort())
+                    updateGlassesUrlDisplay(networkDiscovery.snapshotNow())
+                }
+            }
+        }
+        builder.create().show()
     }
 
     private fun hasLocalNetworkPermission(): Boolean {
@@ -2376,6 +2780,18 @@ class MainActivity : AppCompatActivity() {
 
         @Volatile
         private var sharedWsServer: GlassesWebSocketServer? = null
+
+        @Volatile
+        private var sharedMeshManager: MeshVpnManager? = null
+
+        @Volatile
+        private var sharedBtBridge: BluetoothWsBridgeServer? = null
+
+        @Volatile
+        private var sharedWifiDirectServer: WifiDirectMeshServer? = null
+
+        @Volatile
+        private var sharedPublicRelayServer: PublicRelayWsBridgeServer? = null
 
         private val NOOP_WS_LISTENER = object : GlassesWebSocketServer.Listener {
             override fun onServerStarted(port: Int) = Unit

@@ -394,6 +394,9 @@ class RouteRepository(private val context: Context) {
                 wpObj.put("imagePath", wp.imagePath ?: "")
                 wpObj.put("referenceBrightness", wp.referenceBrightness.toDouble())
                 wpObj.put("referenceEdgeDensity", wp.referenceEdgeDensity.toDouble())
+                if (wp.headingYawDeg != null && wp.headingYawDeg.isFinite()) {
+                    wpObj.put("headingYawDeg", wp.headingYawDeg.toDouble())
+                }
                 val embArr = JSONArray()
                 for (v in wp.embedding) {
                     embArr.put(v.toDouble())
@@ -418,6 +421,11 @@ class RouteRepository(private val context: Context) {
                 val embArr = wpObj.getJSONArray("embedding")
                 val emb = FloatArray(embArr.length()) { idx -> embArr.getDouble(idx).toFloat() }
                 val imgPath = wpObj.optString("imagePath", "").ifBlank { null }
+                val rawYaw = if (wpObj.has("headingYawDeg") && !wpObj.isNull("headingYawDeg")) {
+                    wpObj.optDouble("headingYawDeg", Double.NaN).takeIf { !it.isNaN() }?.toFloat()
+                } else {
+                    null
+                }
                 waypoints.add(
                     RouteWaypoint(
                         index = wpObj.optInt("index", i),
@@ -428,7 +436,8 @@ class RouteRepository(private val context: Context) {
                         embedding = emb,
                         imagePath = imgPath,
                         referenceBrightness = wpObj.optDouble("referenceBrightness", 128.0).toFloat(),
-                        referenceEdgeDensity = wpObj.optDouble("referenceEdgeDensity", 0.1).toFloat()
+                        referenceEdgeDensity = wpObj.optDouble("referenceEdgeDensity", 0.1).toFloat(),
+                        headingYawDeg = rawYaw
                     )
                 )
             }

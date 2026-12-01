@@ -216,9 +216,18 @@
                     android:id="@+id/btnCopyGlassesUrl"
                     android:layout_width="wrap_content"
                     android:layout_height="30dp"
-                    android:minWidth="52dp"
+                    android:minWidth="50dp"
                     android:layout_marginStart="4dp"
                     android:text="Copy"
+                    android:textSize="10sp" />
+
+                <Button
+                    android:id="@+id/btnMeshVpn"
+                    android:layout_width="wrap_content"
+                    android:layout_height="30dp"
+                    android:minWidth="60dp"
+                    android:layout_marginStart="4dp"
+                    android:text="🌐 Mesh"
                     android:textSize="10sp" />
             </LinearLayout>
 

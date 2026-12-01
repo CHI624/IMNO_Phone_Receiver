@@ -1,0 +1,1 @@
+wall_time_ms,elapsed_ms,mode,route_id,matched_index,waypoint_count,direction,direction_changed,is_flip_flop,raw_similarity,smoothed_similarity,second_best_sim,is_confident,ai_inference_ms,e2e_pipeline_ms,progress_fraction,brightness,contrast_std,edge_sharpness,occlusion_ratio,latest_rtt_ms,stream_jitter_ms,stall_count

@@ -134,6 +134,7 @@ class GlassesWebSocketServer(
         val clientAddress = socket.inetAddress?.hostAddress ?: "unknown"
         runCatching {
             socket.tcpNoDelay = true
+            socket.keepAlive = true
             socket.soTimeout = HANDSHAKE_TIMEOUT_MS
         }
 
@@ -484,14 +485,19 @@ class GlassesWebSocketServer(
      * Sends both HUD distance and turn direction prompts to the glasses.
      * The glasses' onResult handler processes:
      * - {"type":"dist", "m":..., "cap":..., "seq":...}
-     * - {"type":"msg", "text":..., "hold_s":...}
+     * - {"type":"msg", "text":..., "dir":..., "next":..., "conf":..., "wp":..., "lowConf":..., "hold_s":...}
      */
     fun sendNavigationUpdate(
         directionText: String,
         distanceMeters: Double,
         captureTimeMs: Long,
         seq: Int,
-        durationSeconds: Double = 2.0
+        durationSeconds: Double = 2.0,
+        directionCode: String? = null,
+        nextDirectionText: String? = null,
+        confidencePct: Int? = null,
+        waypointProgress: String? = null,
+        lowConfidence: Boolean = false
     ) {
         // 1. Distance update for glasses HUD distanceView
         val distObj = JSONObject().apply {
@@ -509,6 +515,11 @@ class GlassesWebSocketServer(
                 put("text", directionText)
                 put("hold_s", durationSeconds)
                 put("duration", durationSeconds)
+                if (!directionCode.isNullOrBlank()) put("dir", directionCode)
+                if (!nextDirectionText.isNullOrBlank()) put("next", nextDirectionText)
+                if (confidencePct != null) put("conf", confidencePct)
+                if (!waypointProgress.isNullOrBlank()) put("wp", waypointProgress)
+                put("lowConf", lowConfidence)
             }
             sendText(msgObj.toString())
         }
@@ -566,7 +577,10 @@ class GlassesWebSocketServer(
                         listener.onTxBytesSent(totalWireBytes)
                     }
                 } catch (_: Exception) {
-                    // Socket closed or transmission error
+                    // Promptly close broken active socket so read loop exits instead of hanging until keepalive timeout
+                    if (activeOutputRef.get() === out) {
+                        closeClientQuietly(activeSocketRef.get())
+                    }
                 }
             }
         }
@@ -658,6 +672,22 @@ class GlassesWebSocketServer(
         internal fun buildStreamControlJson(profile: AdaptiveBitrateController.StreamProfile): String {
             val safeReason = profile.reason.replace("\\", "\\\\").replace("\"", "'")
             return """{"type":"ctrl","tier":"${profile.tier.label}","jpegQuality":${profile.jpegQuality},"minIntervalMs":${profile.minIntervalMs},"reason":"$safeReason"}"""
+        }
+
+        /**
+         * Parses client IMU heading telemetry frames (`{"type":"imu","yawDeg":123.4,"ts":...}`).
+         * Returns `(yawDeg, timestampMs)` or `null` if not a valid IMU frame.
+         */
+        internal fun parseImuTelemetryJson(rawText: String): Pair<Float, Long>? {
+            if (!rawText.contains("\"imu\"")) return null
+            return runCatching {
+                val obj = JSONObject(rawText)
+                if (!obj.optString("type").equals("imu", ignoreCase = true)) return null
+                val yaw = obj.optDouble("yawDeg", Double.NaN)
+                if (yaw.isNaN() || !yaw.isFinite()) return null
+                val ts = obj.optLong("ts", System.currentTimeMillis())
+                yaw.toFloat() to ts
+            }.getOrNull()
         }
 
         internal fun buildRttPingPayload(sentNs: Long): ByteArray {

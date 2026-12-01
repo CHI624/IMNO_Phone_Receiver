@@ -4,8 +4,7 @@ import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.BufferedInputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
@@ -13,6 +12,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.Socket
+import java.util.ArrayDeque
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -43,11 +43,73 @@ class PhoneReceiverFinder(private val context: Context) {
 
     private val isSearching = AtomicBoolean(false)
     private var scanWorkerThread: Thread? = null
+    private var udpWorkerThread: Thread? = null
+    @Volatile private var activeUdpSocket: DatagramSocket? = null
     private var nsdManager: NsdManager? = null
     private var nsdListener: NsdManager.DiscoveryListener? = null
+    private val nsdResolveLock = Any()
+    private val nsdPendingResolves = ArrayDeque<NsdServiceInfo>()
+    private var nsdResolveInFlight = false
+    private val nsdVerifyExecutor = Executors.newCachedThreadPool()
     private var multicastLock: WifiManager.MulticastLock? = null
 
     fun startDiscovery(cachedHost: String?, callback: Callback) {
+        startDiscovery(cachedHost, null, null, null, callback)
+    }
+
+    fun startDiscovery(cachedHost: String?, cachedPort: Int?, callback: Callback) {
+        startDiscovery(cachedHost, cachedPort, null, null, callback)
+    }
+
+    fun startDiscovery(
+        cachedHost: String?,
+        cachedPort: Int?,
+        meshProxyPortProvider: (() -> Int?)?,
+        callback: Callback
+    ) {
+        startDiscovery(cachedHost, cachedPort, meshProxyPortProvider, null, callback)
+    }
+
+    fun startDiscovery(
+        cachedHost: String?,
+        cachedPort: Int?,
+        meshProxyPortProvider: (() -> Int?)?,
+        bluetoothProxyPortProvider: (() -> Int?)?,
+        callback: Callback
+    ) {
+        startDiscovery(cachedHost, cachedPort, meshProxyPortProvider, bluetoothProxyPortProvider, null, callback)
+    }
+
+    fun startDiscovery(
+        cachedHost: String?,
+        cachedPort: Int?,
+        meshProxyPortProvider: (() -> Int?)?,
+        bluetoothProxyPortProvider: (() -> Int?)?,
+        wifiDirectJoiner: ((List<Int>, () -> Boolean, (String) -> Unit) -> Pair<String, Int>?)?,
+        callback: Callback
+    ) {
+        startDiscovery(
+            cachedHost = cachedHost,
+            cachedPort = cachedPort,
+            meshProxyPortProvider = meshProxyPortProvider,
+            bluetoothProxyPortProvider = bluetoothProxyPortProvider,
+            wifiDirectJoiner = wifiDirectJoiner,
+            publicRelayProxyPortProvider = null,
+            publicRelayPeerOnlineProvider = null,
+            callback = callback
+        )
+    }
+
+    fun startDiscovery(
+        cachedHost: String?,
+        cachedPort: Int?,
+        meshProxyPortProvider: (() -> Int?)?,
+        bluetoothProxyPortProvider: (() -> Int?)?,
+        wifiDirectJoiner: ((List<Int>, () -> Boolean, (String) -> Unit) -> Pair<String, Int>?)?,
+        publicRelayProxyPortProvider: (() -> Int?)?,
+        publicRelayPeerOnlineProvider: (() -> Boolean)?,
+        callback: Callback
+    ) {
         stopDiscovery()
         if (!isSearching.compareAndSet(false, true)) return
 
@@ -56,9 +118,42 @@ class PhoneReceiverFinder(private val context: Context) {
             if (!isSearching.get()) return
             if (foundOnce.compareAndSet(false, true)) {
                 isSearching.set(false)
+                runCatching { activeUdpSocket?.close() }
                 stopNsdAndMulticast()
                 callback.onReceiverFound(result)
             }
+        }
+
+        fun probeMeshLoopbackProxy(): DiscoveredPhone? {
+            val meshPort = meshProxyPortProvider?.invoke() ?: return null
+            if (meshPort !in 1..65535) return null
+            val url = verifyHttpDiscover("127.0.0.1", meshPort, timeoutMs = MESH_PROXY_VERIFY_TIMEOUT_MS)
+                ?: return null
+            return DiscoveredPhone(url, "127.0.0.1", meshPort, "MeshVPN")
+        }
+
+        fun probeBluetoothLoopbackProxy(): DiscoveredPhone? {
+            val btPort = bluetoothProxyPortProvider?.invoke() ?: return null
+            if (btPort !in 1..65535) return null
+            val url = verifyHttpDiscover("127.0.0.1", btPort, timeoutMs = BLUETOOTH_PROXY_VERIFY_TIMEOUT_MS)
+                ?: return null
+            return DiscoveredPhone(url, "127.0.0.1", btPort, "Bluetooth")
+        }
+
+        fun probePublicRelayLoopbackProxy(): DiscoveredPhone? {
+            val relayPort = publicRelayProxyPortProvider?.invoke() ?: return null
+            if (relayPort !in 1..65535) return null
+            val url = verifyHttpDiscover("127.0.0.1", relayPort, timeoutMs = PUBLIC_RELAY_VERIFY_TIMEOUT_MS)
+                ?: return null
+            return DiscoveredPhone(url, "127.0.0.1", relayPort, "PublicRelay")
+        }
+
+        fun probeWifiDirectMesh(ports: List<Int>): DiscoveredPhone? {
+            val joiner = wifiDirectJoiner ?: return null
+            val result = joiner(ports, { !isSearching.get() || foundOnce.get() }) { statusMsg ->
+                callback.onStatusUpdate(statusMsg)
+            } ?: return null
+            return DiscoveredPhone(result.first, WifiDirectMeshClient.GROUP_OWNER_IP, result.second, "WiFiDirect")
         }
 
         acquireMulticastLock()
@@ -67,23 +162,63 @@ class PhoneReceiverFinder(private val context: Context) {
         val thread = Thread({
             try {
                 val ifaces = collectLocalIpv4Interfaces()
+                val defaultPorts = CANDIDATE_WS_PORTS.toList()
                 if (ifaces.isEmpty()) {
+                    probeMeshLoopbackProxy()?.let { meshFound ->
+                        deliverFound(meshFound)
+                        return@Thread
+                    }
+                    probePublicRelayLoopbackProxy()?.let { relayFound ->
+                        deliverFound(relayFound)
+                        return@Thread
+                    }
+                    probeWifiDirectMesh(defaultPorts)?.let { p2pFound ->
+                        deliverFound(p2pFound)
+                        return@Thread
+                    }
+                    callback.onStatusUpdate("No Wi-Fi LAN — checking Bluetooth bridge to paired phone…")
+                    probeBluetoothLoopbackProxy()?.let { btFound ->
+                        deliverFound(btFound)
+                        return@Thread
+                    }
                     if (isSearching.get()) {
                         isSearching.set(false)
-                        callback.onDiscoveryFailed("No active Wi-Fi/Hotspot connection on glasses.")
+                        stopNsdAndMulticast()
+                        callback.onDiscoveryFailed("No active Wi-Fi/Hotspot, Wi-Fi Direct, or Bluetooth phone bridge found.")
                     }
                     return@Thread
                 }
 
-                // 1. Instant check: cached phone host + Wi-Fi DHCP server/gateway across supported receiver ports
+                // Launch continuous UDP probe + beacon listener IN PARALLEL for the entire search window
+                // so UDP replies or receiver beacons short-circuit immediately even during subnet sweep.
+                startParallelUdpProbe(ifaces, foundOnce, ::deliverFound)
+
+                // 1. Instant check: same-subnet cached phone host (prioritizing cachedPort) + Wi-Fi DHCP gateway
                 val quickHosts = linkedSetOf<String>()
-                if (!cachedHost.isNullOrBlank()) quickHosts.add(cachedHost.trim())
+                val trimmedCache = cachedHost?.trim()?.takeIf { it.isNotEmpty() && it != "127.0.0.1" }
+                if (trimmedCache != null && isHostInLocalSubnets(trimmedCache, ifaces)) {
+                    quickHosts.add(trimmedCache)
+                }
                 quickHosts.addAll(getDhcpCandidateHosts())
+                val portsToCheck = buildList {
+                    if (cachedPort != null &&
+                        cachedPort in 1..65535 &&
+                        cachedPort != GlassesMeshManager.LOCAL_PROXY_PORT &&
+                        cachedPort != BluetoothWsBridgeClient.LOCAL_PROXY_PORT &&
+                        cachedPort != PublicRelayWsBridgeClient.LOCAL_PROXY_PORT
+                    ) {
+                        add(cachedPort)
+                    }
+                    for (p in CANDIDATE_WS_PORTS) {
+                        if (p !in this) add(p)
+                    }
+                }
                 for (host in quickHosts) {
-                    for (port in CANDIDATE_WS_PORTS) {
+                    for (port in portsToCheck) {
                         if (!isSearching.get() || foundOnce.get()) return@Thread
-                        verifyHttpDiscover(host, port, timeoutMs = 300)?.let { url ->
-                            deliverFound(DiscoveredPhone(url, host, port, "FastProbe"))
+                        verifyHttpDiscover(host, port, timeoutMs = FAST_PROBE_TIMEOUT_MS)?.let { url ->
+                            val method = if (host == WifiDirectMeshClient.GROUP_OWNER_IP) "WiFiDirect" else "FastProbe"
+                            deliverFound(DiscoveredPhone(url, host, port, method))
                             return@Thread
                         }
                     }
@@ -91,31 +226,81 @@ class PhoneReceiverFinder(private val context: Context) {
 
                 callback.onStatusUpdate("Searching Hotspot/Wi-Fi for phone receiver…")
 
-                // 2. Active UDP IMNO_DISCOVER broadcast + reply wait
-                val udpResult = probeViaUdp(ifaces, timeoutMs = 1500)
-                if (udpResult != null) {
-                    deliverFound(udpResult)
-                    return@Thread
+                // Give parallel UDP + mDNS a brief dedicated head start before falling back
+                val udpHeadStartEnd = System.currentTimeMillis() + 1_100L
+                while (isSearching.get() && !foundOnce.get() && System.currentTimeMillis() < udpHeadStartEnd) {
+                    Thread.sleep(60)
                 }
-
                 if (!isSearching.get() || foundOnce.get()) return@Thread
 
-                // 3. Parallel TCP /discover sweep across active /24 subnet(s)
-                callback.onStatusUpdate("Scanning local subnet on port $DEFAULT_WS_PORT…")
-                val tcpResult = scanSubnetsForDiscover(ifaces, foundOnce)
+                // 2. Public Wi-Fi AP-Isolation Fallback #1: Embedded Cloud Mesh (tsnet), if online
+                probeMeshLoopbackProxy()?.let { meshFound ->
+                    deliverFound(meshFound)
+                    return@Thread
+                }
+                if (!isSearching.get() || foundOnce.get()) return@Thread
+
+                // 2b. Zero-Login Encrypted Public Wi-Fi Relay (PAL3.0 / attwifi / eduroam / Emulator NAT):
+                // Try immediately when the phone receiver is already active on the relay (zero Wi-Fi switch or popups!)
+                if (publicRelayPeerOnlineProvider?.invoke() == true || publicRelayProxyPortProvider?.invoke() != null) {
+                    callback.onStatusUpdate("Public Wi-Fi isolated — connecting via zero-login encrypted relay…")
+                    probePublicRelayLoopbackProxy()?.let { relayFound ->
+                        deliverFound(relayFound)
+                        return@Thread
+                    }
+                }
+                if (!isSearching.get() || foundOnce.get()) return@Thread
+
+                // 3. Public Wi-Fi AP-Isolation Fallback #2 (Zero-Config, High-Speed Wi-Fi):
+                // Auto-join phone's Wi-Fi Direct Mesh group (DIRECT-IM-IMNO -> 192.168.49.1) — NO auth key needed!
+                probeWifiDirectMesh(portsToCheck)?.let { p2pFound ->
+                    deliverFound(p2pFound)
+                    return@Thread
+                }
+                if (!isSearching.get() || foundOnce.get()) return@Thread
+
+                // 4. Public Wi-Fi AP-Isolation Fallback #3 (Zero-Config): Bluetooth Classic RFCOMM bridge
+                if (bluetoothProxyPortProvider?.invoke() != null) {
+                    callback.onStatusUpdate("Trying Bluetooth bridge to paired phone…")
+                    probeBluetoothLoopbackProxy()?.let { btFound ->
+                        deliverFound(btFound)
+                        return@Thread
+                    }
+                }
+                if (!isSearching.get() || foundOnce.get()) return@Thread
+
+                // 5. Parallel TCP /discover sweep across active /24 subnet(s) (while UDP + mDNS keep listening!)
+                callback.onStatusUpdate("Scanning local subnet on ports 8080/8082…")
+                val tcpResult = scanSubnetsForDiscover(ifaces, foundOnce, portsToCheck)
                 if (tcpResult != null) {
                     deliverFound(tcpResult)
                     return@Thread
                 }
 
+                // Final fallback checks in case peer came online during the subnet sweep
+                probePublicRelayLoopbackProxy()?.let { relayFound ->
+                    deliverFound(relayFound)
+                    return@Thread
+                }
+                probeMeshLoopbackProxy()?.let { meshFound ->
+                    deliverFound(meshFound)
+                    return@Thread
+                }
+                probeBluetoothLoopbackProxy()?.let { btFound ->
+                    deliverFound(btFound)
+                    return@Thread
+                }
+
                 if (isSearching.get() && !foundOnce.get()) {
                     isSearching.set(false)
+                    runCatching { activeUdpSocket?.close() }
                     stopNsdAndMulticast()
-                    callback.onDiscoveryFailed("Phone receiver not found yet. Ensure IMNO_Phone_Receiver is open on same Wi-Fi/Hotspot.")
+                    callback.onDiscoveryFailed("Phone receiver not found yet. Open IMNO_Phone_Receiver on phone (Wi-Fi Direct Mesh or same Wi-Fi/Hotspot).")
                 }
             } catch (e: Exception) {
                 if (isSearching.get() && !foundOnce.get()) {
                     isSearching.set(false)
+                    runCatching { activeUdpSocket?.close() }
                     stopNsdAndMulticast()
                     callback.onDiscoveryFailed("Discovery error: ${e.message}")
                 }
@@ -128,18 +313,149 @@ class PhoneReceiverFinder(private val context: Context) {
 
     fun stopDiscovery() {
         isSearching.set(false)
+        runCatching { activeUdpSocket?.close() }
+        activeUdpSocket = null
+        udpWorkerThread?.interrupt()
+        udpWorkerThread = null
         scanWorkerThread?.interrupt()
         scanWorkerThread = null
         stopNsdAndMulticast()
+    }
+
+    private fun startParallelUdpProbe(
+        ifaces: List<LocalIface>,
+        foundOnce: AtomicBoolean,
+        deliverFound: (DiscoveredPhone) -> Unit
+    ) {
+        val thread = Thread({
+            var sock: DatagramSocket? = null
+            try {
+                sock = try {
+                    DatagramSocket(null).apply {
+                        reuseAddress = true
+                        broadcast = true
+                        soTimeout = 350
+                        bind(InetSocketAddress("0.0.0.0", DISCOVERY_UDP_PORT))
+                    }
+                } catch (_: Exception) {
+                    DatagramSocket().apply {
+                        broadcast = true
+                        soTimeout = 350
+                    }
+                }
+                activeUdpSocket = sock
+
+                val targets = linkedSetOf("255.255.255.255")
+                ifaces.mapNotNull { it.broadcastIp }.forEach { targets.add(it) }
+                val probeBytes = "IMNO_DISCOVER".toByteArray(Charsets.UTF_8)
+                val buf = ByteArray(1024)
+                var lastProbeSentMs = 0L
+
+                while (isSearching.get() && !foundOnce.get() && !sock.isClosed) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastProbeSentMs >= 900L) {
+                        lastProbeSentMs = now
+                        for (addr in targets) {
+                            runCatching {
+                                val dest = InetAddress.getByName(addr)
+                                sock.send(DatagramPacket(probeBytes, probeBytes.size, dest, DISCOVERY_UDP_PORT))
+                            }
+                        }
+                    }
+
+                    try {
+                        val pkt = DatagramPacket(buf, buf.size)
+                        sock.receive(pkt)
+                        if (!isSearching.get() || foundOnce.get()) break
+                        val senderIp = pkt.address?.hostAddress ?: continue
+                        if (ifaces.any { it.ip == senderIp }) continue
+                        val payload = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
+                        extractDiscoveredPhoneFromUdpJson(payload, senderIp)?.let { found ->
+                            // Verify off-loop or directly with generous Wi-Fi/emulator wake timeout
+                            val verifiedUrl = verifyHttpDiscover(found.host, found.port, timeoutMs = CANDIDATE_VERIFY_TIMEOUT_MS)
+                            if (verifiedUrl != null) {
+                                deliverFound(found.copy(wsUrl = verifiedUrl))
+                                return@Thread
+                            }
+                            for (altPort in CANDIDATE_WS_PORTS) {
+                                if (!isSearching.get() || foundOnce.get()) return@Thread
+                                if (altPort == found.port) continue
+                                verifyHttpDiscover(found.host, altPort, timeoutMs = 450)?.let { url ->
+                                    deliverFound(DiscoveredPhone(url, found.host, altPort, "UDP"))
+                                    return@Thread
+                                }
+                            }
+                        }
+                    } catch (_: java.net.SocketTimeoutException) {
+                        // Normal wake cycle to re-send probe & check isSearching
+                    }
+                }
+            } catch (_: Exception) {
+                // Socket closed on stopDiscovery or UDP unavailable
+            } finally {
+                runCatching { sock?.close() }
+                if (activeUdpSocket === sock) activeUdpSocket = null
+            }
+        }, "PhoneReceiverFinder-UDP")
+        thread.isDaemon = true
+        udpWorkerThread = thread
+        thread.start()
     }
 
     private fun startNsdBrowse(
         foundOnce: AtomicBoolean,
         deliverFound: (DiscoveredPhone) -> Unit
     ) {
+        synchronized(nsdResolveLock) {
+            nsdPendingResolves.clear()
+            nsdResolveInFlight = false
+        }
         runCatching {
             val mgr = (context.getSystemService(Context.NSD_SERVICE) as? NsdManager) ?: return
             nsdManager = mgr
+
+            fun drainNextNsdResolve() {
+                if (!isSearching.get() || foundOnce.get()) return
+                val nextInfo = synchronized(nsdResolveLock) {
+                    if (nsdResolveInFlight || nsdPendingResolves.isEmpty()) return
+                    nsdResolveInFlight = true
+                    nsdPendingResolves.removeFirst()
+                }
+                @Suppress("DEPRECATION")
+                val started = runCatching {
+                    mgr.resolveService(
+                        nextInfo,
+                        object : NsdManager.ResolveListener {
+                            override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
+                                synchronized(nsdResolveLock) { nsdResolveInFlight = false }
+                                drainNextNsdResolve()
+                            }
+
+                            override fun onServiceResolved(resolved: NsdServiceInfo) {
+                                synchronized(nsdResolveLock) { nsdResolveInFlight = false }
+                                drainNextNsdResolve()
+                                if (!isSearching.get() || foundOnce.get()) return
+                                @Suppress("DEPRECATION")
+                                val host = resolved.host?.hostAddress ?: return
+                                val port = if (resolved.port > 0) resolved.port else DEFAULT_WS_PORT
+                                // Offload HTTP verification so NSD binder thread never blocks
+                                runCatching {
+                                    nsdVerifyExecutor.execute {
+                                        if (!isSearching.get() || foundOnce.get()) return@execute
+                                        val url = verifyHttpDiscover(host, port, timeoutMs = CANDIDATE_VERIFY_TIMEOUT_MS)
+                                            ?: return@execute
+                                        deliverFound(DiscoveredPhone(url, host, port, "mDNS"))
+                                    }
+                                }
+                            }
+                        }
+                    )
+                }.isSuccess
+                if (!started) {
+                    synchronized(nsdResolveLock) { nsdResolveInFlight = false }
+                }
+            }
+
             val dl = object : NsdManager.DiscoveryListener {
                 override fun onDiscoveryStarted(regType: String) = Unit
                 override fun onDiscoveryStopped(serviceType: String) = Unit
@@ -151,22 +467,12 @@ class PhoneReceiverFinder(private val context: Context) {
 
                 override fun onServiceFound(serviceInfo: NsdServiceInfo) {
                     if (!isSearching.get() || foundOnce.get()) return
-                    @Suppress("DEPRECATION")
-                    runCatching {
-                        mgr.resolveService(
-                            serviceInfo,
-                            object : NsdManager.ResolveListener {
-                                override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) = Unit
-                                override fun onServiceResolved(resolved: NsdServiceInfo) {
-                                    @Suppress("DEPRECATION")
-                                    val host = resolved.host?.hostAddress ?: return
-                                    val port = if (resolved.port > 0) resolved.port else DEFAULT_WS_PORT
-                                    val url = verifyHttpDiscover(host, port, timeoutMs = 500) ?: return
-                                    deliverFound(DiscoveredPhone(url, host, port, "mDNS"))
-                                }
-                            }
-                        )
+                    synchronized(nsdResolveLock) {
+                        if (nsdPendingResolves.size < 16) {
+                            nsdPendingResolves.addLast(serviceInfo)
+                        }
                     }
+                    drainNextNsdResolve()
                 }
             }
             nsdListener = dl
@@ -174,76 +480,10 @@ class PhoneReceiverFinder(private val context: Context) {
         }
     }
 
-    private fun probeViaUdp(
-        ifaces: List<LocalIface>,
-        timeoutMs: Int
-    ): DiscoveredPhone? {
-        var sock: DatagramSocket? = null
-        try {
-            sock = try {
-                DatagramSocket(null).apply {
-                    reuseAddress = true
-                    broadcast = true
-                    soTimeout = 350
-                    bind(InetSocketAddress("0.0.0.0", DISCOVERY_UDP_PORT))
-                }
-            } catch (_: Exception) {
-                DatagramSocket().apply {
-                    broadcast = true
-                    soTimeout = 350
-                }
-            }
-
-            val targets = linkedSetOf("255.255.255.255")
-            ifaces.mapNotNull { it.broadcastIp }.forEach { targets.add(it) }
-            val probeBytes = "IMNO_DISCOVER".toByteArray(Charsets.UTF_8)
-
-            repeat(2) {
-                for (addr in targets) {
-                    runCatching {
-                        val dest = InetAddress.getByName(addr)
-                        sock.send(DatagramPacket(probeBytes, probeBytes.size, dest, DISCOVERY_UDP_PORT))
-                    }
-                }
-
-                val deadline = System.currentTimeMillis() + (timeoutMs / 2)
-                val buf = ByteArray(1024)
-                while (isSearching.get() && System.currentTimeMillis() < deadline) {
-                    try {
-                        val pkt = DatagramPacket(buf, buf.size)
-                        sock.receive(pkt)
-                        val senderIp = pkt.address?.hostAddress ?: continue
-                        if (ifaces.any { it.ip == senderIp }) continue
-                        val payload = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
-                        extractDiscoveredPhoneFromUdpJson(payload, senderIp)?.let { found ->
-                            val verifiedUrl = verifyHttpDiscover(found.host, found.port, timeoutMs = 350)
-                            if (verifiedUrl != null) {
-                                return found.copy(wsUrl = verifiedUrl)
-                            }
-                            // Only accept unverified UDP endpoint if fallback ports aren't active
-                            for (altPort in CANDIDATE_WS_PORTS) {
-                                if (altPort == found.port) continue
-                                verifyHttpDiscover(found.host, altPort, timeoutMs = 220)?.let { url ->
-                                    return DiscoveredPhone(url, found.host, altPort, "UDP")
-                                }
-                            }
-                        }
-                    } catch (_: java.net.SocketTimeoutException) {
-                        // loop
-                    }
-                }
-            }
-        } catch (_: Exception) {
-            // Fall through to subnet sweep
-        } finally {
-            runCatching { sock?.close() }
-        }
-        return null
-    }
-
     private fun scanSubnetsForDiscover(
         ifaces: List<LocalIface>,
-        foundOnce: AtomicBoolean
+        foundOnce: AtomicBoolean,
+        portsToCheck: List<Int>
     ): DiscoveredPhone? {
         val myIps = ifaces.map { it.ip }.toSet()
         val candidates = linkedSetOf<String>()
@@ -262,28 +502,34 @@ class PhoneReceiverFinder(private val context: Context) {
         }
         if (candidates.isEmpty()) return null
 
-        val pool = Executors.newFixedThreadPool(24)
+        val pool = Executors.newFixedThreadPool(32)
         var discovered: DiscoveredPhone? = null
         try {
-            val futures = candidates.map { host ->
-                pool.submit {
-                    for (port in CANDIDATE_WS_PORTS) {
-                        if (!isSearching.get() || foundOnce.get() || discovered != null) return@submit
-                        val url = verifyHttpDiscover(host, port, timeoutMs = 220)
-                        if (url != null) {
-                            synchronized(this) {
-                                if (discovered == null) {
-                                    discovered = DiscoveredPhone(url, host, port, "SubnetScan")
+            // Sweep primary ports first (8080, 8082) across the subnet before secondary fallbacks
+            val primaryPorts = portsToCheck.filter { it == 8080 || it == 8082 }.ifEmpty { listOf(DEFAULT_WS_PORT) }
+            val secondaryPorts = portsToCheck.filter { it !in primaryPorts }
+            for (portBatch in listOf(primaryPorts, secondaryPorts)) {
+                if (portBatch.isEmpty() || !isSearching.get() || foundOnce.get() || discovered != null) break
+                val futures = candidates.map { host ->
+                    pool.submit {
+                        for (port in portBatch) {
+                            if (!isSearching.get() || foundOnce.get() || discovered != null) return@submit
+                            val url = verifyHttpDiscover(host, port, timeoutMs = SUBNET_SWEEP_TIMEOUT_MS)
+                            if (url != null) {
+                                synchronized(this) {
+                                    if (discovered == null) {
+                                        discovered = DiscoveredPhone(url, host, port, "SubnetScan")
+                                    }
                                 }
+                                return@submit
                             }
-                            return@submit
                         }
                     }
                 }
-            }
-            for (f in futures) {
-                if (!isSearching.get() || foundOnce.get() || discovered != null) break
-                runCatching { f.get() }
+                for (f in futures) {
+                    if (!isSearching.get() || foundOnce.get() || discovered != null) break
+                    runCatching { f.get() }
+                }
             }
         } finally {
             pool.shutdownNow()
@@ -325,6 +571,10 @@ class PhoneReceiverFinder(private val context: Context) {
     }
 
     private fun stopNsdAndMulticast() {
+        synchronized(nsdResolveLock) {
+            nsdPendingResolves.clear()
+            nsdResolveInFlight = false
+        }
         runCatching {
             val mgr = nsdManager
             val dl = nsdListener
@@ -373,26 +623,85 @@ class PhoneReceiverFinder(private val context: Context) {
         val CANDIDATE_WS_PORTS = intArrayOf(8080, 8082, 8083, 8084, 8085)
         const val DISCOVERY_UDP_PORT = 8081
         const val NSD_SERVICE_TYPE = "_imno-glasses._tcp."
+        private const val FAST_PROBE_TIMEOUT_MS = 650
+        private const val CANDIDATE_VERIFY_TIMEOUT_MS = 1_200
+        private const val MESH_PROXY_VERIFY_TIMEOUT_MS = 2_500
+        private const val PUBLIC_RELAY_VERIFY_TIMEOUT_MS = 3_500
+        private const val BLUETOOTH_PROXY_VERIFY_TIMEOUT_MS = 4_000
+        private const val SUBNET_SWEEP_TIMEOUT_MS = 280
 
         private val WS_URL_REGEX = Regex(""""wsUrl"\s*:\s*"([^"]+)"""")
         private val WS_PORT_REGEX = Regex(""""wsPort"\s*:\s*(\d+)""")
 
+        internal fun isHostInLocalSubnets(host: String, ifaces: List<LocalIface>): Boolean {
+            val hostInt = parseIpv4ToInt(host) ?: return true
+            for (iface in ifaces) {
+                val localInt = parseIpv4ToInt(iface.ip) ?: continue
+                val mask = -1 shl (32 - iface.prefixLength.coerceIn(8, 30))
+                if ((hostInt and mask) == (localInt and mask)) return true
+            }
+            return false
+        }
+
         fun verifyHttpDiscover(host: String, port: Int, timeoutMs: Int): String? {
             return Socket().use { sock ->
                 try {
+                    sock.tcpNoDelay = true
                     sock.connect(InetSocketAddress(host, port), timeoutMs)
                     sock.soTimeout = timeoutMs
                     val out = sock.getOutputStream()
                     out.write("GET /discover HTTP/1.1\r\nHost: $host:$port\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
                     out.flush()
-                    val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
-                    val status = reader.readLine() ?: return null
+                    val input = BufferedInputStream(sock.getInputStream())
+                    val status = readAsciiLine(input) ?: return null
                     if (!status.contains("200")) return null
-                    val body = reader.readText()
+                    var contentLength = -1
+                    while (true) {
+                        val header = readAsciiLine(input) ?: break
+                        if (header.isEmpty()) break
+                        if (header.lowercase().startsWith("content-length:")) {
+                            contentLength = header.substringAfter(':').trim().toIntOrNull() ?: -1
+                        }
+                    }
+                    val body = if (contentLength in 1..65_536) {
+                        val buf = ByteArray(contentLength)
+                        var offset = 0
+                        while (offset < contentLength) {
+                            val read = input.read(buf, offset, contentLength - offset)
+                            if (read <= 0) break
+                            offset += read
+                        }
+                        String(buf, 0, offset, Charsets.UTF_8)
+                    } else {
+                        val sb = StringBuilder()
+                        val chunk = ByteArray(1024)
+                        while (sb.length < 16_384) {
+                            val n = try {
+                                input.read(chunk)
+                            } catch (_: java.net.SocketTimeoutException) {
+                                if (sb.isNotEmpty()) break else throw java.net.SocketTimeoutException()
+                            }
+                            if (n <= 0) break
+                            sb.append(String(chunk, 0, n, Charsets.UTF_8))
+                            if (sb.indexOf("}") >= 0 && sb.contains("imno-glasses-receiver", ignoreCase = true)) break
+                        }
+                        sb.toString()
+                    }
                     parseHttpDiscoverResponse(body, host, port)
                 } catch (_: Exception) {
                     null
                 }
+            }
+        }
+
+        private fun readAsciiLine(input: BufferedInputStream): String? {
+            val sb = StringBuilder()
+            while (true) {
+                val b = input.read()
+                if (b == -1) return if (sb.isEmpty()) null else sb.toString()
+                val c = b.toChar()
+                if (c == '\n') return sb.toString().trimEnd('\r')
+                if (sb.length < 4096) sb.append(c)
             }
         }
 

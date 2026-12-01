@@ -1,0 +1,280 @@
+\documentclass[sigconf,10pt]{acmart}
+
+% Clean technical report header for CS 53600 Bonus Project (acm sigconf 10pt two-column)
+\settopmatter{printacmref=false}
+\renewcommand\footnotetextcopyrightpermission[1]{}
+\setcopyright{none}
+
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{array}
+\usepackage{balance}
+
+\AtBeginDocument{%
+  \providecommand\BibTeX{{Bib\TeX}}%
+}
+
+\begin{document}
+\emergencystretch=1.2em
+
+\title{ML Pathfinder on INMO Air2: Real-Time Visual Place Navigation over a Resilient Adaptive Wireless Mesh}
+
+\author{Victor C. Agbara}
+\affiliation{%
+  \institution{Purdue University — CS 53600 (Prof. Chunyi Peng)}
+  \city{West Lafayette}
+  \state{IN}
+  \country{USA}
+}
+
+\renewcommand{\shortauthors}{V. C. Agbara}
+
+\begin{abstract}
+We present \textit{ML Pathfinder}, a wearable smart-glasses indoor navigation system built across an INMO Air2 smart-glasses streamer, an Android smartphone AI receiver, and a laptop telemetry view. Without GPS or external infrastructure, the system streams live camera frames over a custom zero-configuration RFC-6455 WebSocket pipeline (Part~A), extracts illumination-normalized, crowd-resistant 288-D Hybrid Spatial Visual Place Recognition (VPR) descriptors to deliver real-time turn-by-turn augmented-reality HUD guidance in ${\sim}2$--$7$\,ms (Part~B), and logs fine-grained networking and AI user-experience metrics in the wild (Part~C). Across 25 qualifying baseline field runs totaling 93.87~minutes (62,481 frames, 1,523.5\,MB), Part~C telemetry exposed two critical wireless bottlenecks: (1) fixed-bitrate queueing bufferbloat on 2-hop Home Wi-Fi (219.1\,ms mean / 1,096\,ms P95 RTT, 11.86~stalls/min) and congested Lab Hotspot runs (up to 373.5\,ms mean Lab E2E HUD latency and 1.53\% sequence loss), and (2) AP client isolation on Purdue \texttt{PAL3.0} completely blocking baseline peer-to-peer connection (zero native Part~C \texttt{PAL3.0} sessions; 10 early Lab traces tagged \texttt{PAL3.0} were actually Hotspot runs). To solve both (Part~D), we implemented closed-loop Adaptive Bitrate (ABR) control backed by \textsc{ping}/\textsc{pong} RTT and stall detection, alongside a zero-configuration multi-tier public Wi-Fi bypass combining concurrent Wi-Fi Direct autonomous groups (\texttt{DIRECT-IM-IMNO}), Bluetooth RFCOMM tunneling, and userspace Tailscale (\texttt{tsnet}) DERP relays. Across 16 preliminary Part~D field runs (37.36~minutes, 13,634 frames), Home Wi-Fi mean RTT dropped by 87.2\%, P95 RTT by 92.3\%, and stalls/min by 94.9\%, while 5 true Nov~25 Lab \texttt{PAL3.0} concurrent trials achieved \textbf{0.00\% packet loss, 0 failures, 0.23~stalls/min, 99.4\,ms E2E latency, and 98.6\% VPR confidence}.
+\end{abstract}
+
+\keywords{Smart Glasses, Visual Place Recognition, Mobile Streaming, Adaptive Bitrate Control, Wi-Fi Direct, Public Wi-Fi AP Isolation}
+
+\maketitle
+\pagestyle{plain}
+
+%======================================================================
+\section{Introduction}
+\label{sec:intro}
+%======================================================================
+Hands-free indoor navigation on optical head-mounted displays remains challenging because GPS signals attenuate inside buildings, inertial dead reckoning drifts rapidly, and smart-glasses hardware lacks the compute headroom of modern smartphones. Conversely, offloading camera perception to a companion smartphone introduces wireless transport fragility: campus networks enforce access-point (AP) client isolation, congested 2.4/5\,GHz bands spike tail latency, and unpaced JPEG bursts trigger receiver stalls that degrade navigation safety.
+
+To address both problems end-to-end, we designed and evaluated \textit{ML Pathfinder} on the INMO Air2 smart glasses, paired with an Android companion receiver (OnePlus 12R) and a laptop monitoring console. As required by the CS~53600 Bonus Project across Parts~A--D:
+\begin{itemize}
+  \item \textbf{Part~A (Live Streaming Foundation):} A zero-IP, multi-channel discovery and RFC-6455 WebSocket binary streaming stack between INMO Air2 (\texttt{:glasses}) and Android receiver (\texttt{:app}) with laptop mirroring and sub-second drop recovery.
+  \item \textbf{Part~B (AI Visual Pathfinding):} An on-device 288-D Hybrid Spatial VPR pipeline operating on downsampled $64\times 64$ frames with blockwise local illumination normalization, crowd-weighted oriented gradients (HOG), shift-tolerant matching, topological continuity, and an AR HUD overlay showing directional cues or a low-confidence alignment indicator (`?') when similarity drops below 60\%.
+  \item \textbf{Part~C (In-the-Wild Evaluation):} A 25-run, 93.87-minute (62,481 frames, 1,985 AI steps) multi-environment baseline study across Lab Hotspot, Office Hotspot, and Home Wi-Fi—plus discovery that Purdue \texttt{PAL3.0} AP isolation blocked direct peer connectivity altogether—pinpointing bufferbloat and AP client isolation as primary failure modes.
+  \item \textbf{Part~D (Enhancements \& Re-Evaluation):} Closed-loop Adaptive Bitrate (ABR) pacing plus a zero-configuration public Wi-Fi mesh (Wi-Fi Direct concurrent group, Bluetooth RFCOMM, and userspace Tailscale \texttt{tsnet}), evaluated across 16 new runs (37.36~min, 13,634 frames) including 5 true Nov~25 concurrent \texttt{PAL3.0} sessions.
+\end{itemize}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.92\textwidth]{figures/fig1_partA_throughput_latency.png}
+  \Description{Two-panel bar chart comparing baseline Part C downlink throughput in kbps and mean WebSocket PING/PONG RTT in ms across Lab Hotspot, Office Hotspot, and Home Wi-Fi.}
+  \caption{Part~C Baseline (25 runs, 93.87~min, corrected network attribution): Downlink streaming throughput (left) and mean WebSocket \textsc{ping}/\textsc{pong} RTT (right) across Lab Hotspot (13 runs), Office Hotspot (8 runs), and Home Wi-Fi (4 runs). Native \texttt{PAL3.0} connections were completely blocked by AP client isolation in Part~C.}
+  \label{fig:partc_net}
+\end{figure*}
+
+%======================================================================
+\section{Part A: Live Smart-Glasses Streaming}
+\label{sec:parta}
+%======================================================================
+\subsection{Three-Tier System Topology}
+The streaming pipeline spans three devices: (1) \textbf{INMO Air2 smart glasses} (32-bit \texttt{armeabi-v7a}, Android~9) running \texttt{:glasses} (\texttt{CameraFrame\allowbreak Streamer}), which captures world-facing \texttt{Camera2} \texttt{YUV\_420\_888} frames at $640\times 480$, converts YUV to compact JPEG payloads, and renders incoming turn-by-turn text and distance telemetry on the optical display; (2) \textbf{Android smartphone receiver} (OnePlus 12R, \texttt{arm64-v8a}, Android~14) running \texttt{:app} (\texttt{Glasses\allowbreak WebSocket\allowbreak Server}), which decodes JPEGs, drives Part~B VPR inference, and pushes HUD instructions back; and (3) \textbf{Laptop console}, connected via \texttt{adb}/\texttt{scrcpy} (and \texttt{emulator\_lan\_bridge.py} in emulation) to mirror live HUD frames and collect packet logs. Alongside WebSocket ingest, \texttt{:app} supports RTSP (\texttt{ExoPlayer}), local camera, and synthetic demo corridor feeds.
+
+\subsection{Zero-IP Dynamic Discovery and Protocol}
+Because mobile hotspots and campus DHCP leases change IPs across walks, \texttt{PhoneReceiver\allowbreak Finder} on the glasses discovers \texttt{:app} automatically via four parallel channels:
+\begin{enumerate}
+  \item \textbf{FastProbe:} Instant TCP \texttt{GET /discover} checks on same-subnet cached hosts and the Wi-Fi DHCP gateway/server IP.
+  \item \textbf{UDP Probe/Beacon (\texttt{:8081}):} Periodic \texttt{IMNO\_DISCOVER} broadcasts paired with a 2.5\,s receiver beacon carrying JSON metadata (\texttt{wsPort}, \texttt{wsUrl}).
+  \item \textbf{mDNS / Android NSD:} Advertising and serialized resolution of \texttt{\_imno-glasses.\allowbreak \_tcp.} verified via HTTP \texttt{/discover} before WebSocket upgrade.
+  \item \textbf{Parallel \texttt{/24} Subnet Sweep:} 32-thread TCP probing when multicast/broadcast is filtered.
+\end{enumerate}
+
+Once discovered, \texttt{:glasses} opens a custom pure-Kotlin RFC-6455 WebSocket client to \texttt{ws://<ip>:8080/ingest}. Each uplink video message is transmitted as a masked binary frame with a 12-byte big-endian header:
+\[
+\underbrace{\texttt{seq}}_{\text{4B int32}} \;\parallel\; \underbrace{\texttt{captureTimeMs}}_{\text{8B int64}} \;\parallel\; \underbrace{\texttt{JPEG payload}}_{N\text{ bytes}}.
+\]
+At 1\,Hz, the server sends a 12-byte binary \textsc{ping} tagged with prefix \texttt{"RTTP"} and a nanosecond timestamp; \texttt{:glasses} immediately echoes an \texttt{OPCODE\_PONG} frame, providing continuous, clock-skew-free RTT telemetry. Downlink HUD guidance and ABR directives flow as UTF-8 \texttt{OPCODE\_TEXT} JSON (\texttt{msg}, \texttt{dist}, and \texttt{ctrl}).
+
+\subsection{Drop Recovery and Socket Hardening}
+Field trials exposed transient Wi-Fi stalls where overlapping reconnects raced against dying reader threads. We hardened the transport with: (i) a monotonic \texttt{activeSessionId} guard so superseded reader threads cannot tear down a newer session, (ii) deterministic \texttt{Content-Length} framing in \texttt{verifyHttp\allowbreak Discover} to prevent 2.5\,s EOF hangs, (iii) serialized \texttt{NsdManager.\allowbreak resolveService} queuing, (iv) foreign-subnet cache rejection, and (v) immediate socket teardown on write errors with TCP \texttt{SO\_KEEPALIVE}.
+
+%======================================================================
+\section{Part B: ML Pathfinder AI Navigation}
+\label{sec:partb}
+%======================================================================
+To provide turn-by-turn indoor wayfinding without GPS, Part~B executes an on-device Visual Place Recognition (VPR) and topological localization engine (\texttt{VisualPlace\allowbreak EmbeddingExtractor} and \texttt{VisualPlace\allowbreak Localizer}) over the incoming Part~A video stream. Users pre-configure VPR descriptors, inference interval (250--1,000\,ms), similarity threshold (50--75\%), topological prior, and illumination normalization in Settings, and control execution via runtime \textbf{Record}, \textbf{Start}, \textbf{Pause}, and \textbf{Stop} controls.
+
+\begin{figure}[t]
+  \centering
+  \begin{minipage}[b]{0.47\linewidth}
+    \centering
+    \includegraphics[width=\linewidth]{figures/fig_ui_nav_office.jpg}
+  \end{minipage}\hfill
+  \begin{minipage}[b]{0.47\linewidth}
+    \centering
+    \includegraphics[width=\linewidth]{figures/fig_ui_p2p_lab.jpg}
+  \end{minipage}
+  \Description{Side-by-side Android phone receiver screenshots showing live smart-glasses camera stream, AR directional arrow HUD overlay, matched reference thumbnail, and active Wi-Fi Direct P2P and Bluetooth bridge badges.}
+  \caption{Live receiver HUD during real-world testing: (left) Part~C Office Hotspot navigation showing 90\% similarity, matched waypoint thumbnail, and 9.0\,ms inference latency; (right) Part~D Lab \texttt{PAL3.0} testing over concurrent Wi-Fi Direct P2P (\texttt{192.168.49.1}) with \texttt{P2P(1)} and \texttt{BT} badges active while campus Wi-Fi stays connected.}
+  \label{fig:ui_screenshots}
+\end{figure}
+
+\subsection{288-D Hybrid Spatial VPR Descriptor}
+Each decoded camera frame is area-resampled to a canonical $64\times 64$ RGB image to cap per-frame compute to ${\sim}2$--$7$\,ms regardless of uplink resolution. Let $Y(x,y)$ denote ITU-R BT.601 luminance. To achieve robustness against glare and dim hallways, the frame is divided into a $4\times 4$ block grid, and each pixel's luminance is locally normalized using bilinearly interpolated block means $\mu(x,y)$ and standard deviations $\sigma(x,y)$:
+\begin{equation}
+  \tilde{Y}(x,y) = \frac{Y(x,y) - \mu(x,y)}{\max(\sigma(x,y), 8.0)}.
+\end{equation}
+A $3\times 3$ Sobel operator computes gradient magnitude $g(x,y)$ and 8-bin unsigned orientation $b(x,y)\in\{0,\dots,7\}$ over $\tilde{Y}$. Concurrently, normalized chromaticity $(r',g')$ and opponent color channels $(r-g,\, \frac{r+g}{2}-b)$ capture illumination-invariant color layout. To mitigate occlusion by pedestrians walking ahead of the wearer, cell weights $w(c_x,c_y)$ amplify upper ceiling signs and lateral wall frames ($w=1.35$ for $c_y \le 1$; $w=1.20$ for $c_y=2, c_x\in\{0,3\}$) while down-weighting the lower-center pedestrian zone ($w=0.25$ for $c_y=3, c_x\in\{1,2\}$).
+
+The default \texttt{HYBRID\_SPATIAL\_VPR} mode fuses four zero-centered, signed-square-root ($\text{sgn}(v)\sqrt{|v|}$), $L_2$-weighted sub-vectors into a single 288-D unit vector:
+\begin{enumerate}
+  \item \textbf{128-D Weighted HOG:} $4\times 4$ cells $\times$ 8 gradient orientation bins (sub-weight $0.48$).
+  \item \textbf{32-D Structural Luminance Pool:} $8\times 4$ coarse intensity grid capturing corridor geometry (sub-weight $0.52$).
+  \item \textbf{96-D Chromaticity \& Color Moments:} $4\times 4$ cells $\times$ 6 features $(r'-\frac{1}{3}, g'-\frac{1}{3}, \text{RG}, \text{YB}, \text{Sat}, |\tilde{Y}|)$ (sub-weight $0.55$).
+  \item \textbf{32-D Low-Frequency 2D DCT:} $4\times 8$ DCT structural coefficients over an $8\times 8$ pooled luminance map.
+\end{enumerate}
+Two alternative modes—256-D \texttt{ILLUMINATION\_\allowbreak INVARIANT\_HOG} and 192-D \texttt{COMPACT\_\allowbreak APPEARANCE}—are selectable in Settings.
+
+\subsection{Shift-Tolerant Matching and Topological Localization}
+Head yaw and pitch during walking shift landmarks across cell boundaries. To tolerate natural head motion ($\pm 25\%$ horizontal FOV, $\pm 15\%$ vertical FOV), \texttt{cosineSimilarity} spatially debiases HOG and color channels across cells and evaluates shifted correlations at integer eighth-frame offsets $\Delta x \in [-2,2]$, $\Delta y \in [-1,1]$ with sub-cell $\pm 0.5$ horizontal refinement and shift-distance penalty $p(\Delta x, \Delta y) = \max(0.75, 1 - 0.030|\Delta x| - 0.035|\Delta y|)$. The best correlation $s^*$ is calibrated via $s_{\text{cal}} = (s^*)^{0.67} \in [0,1]$.
+
+During navigation along an $N$-waypoint recorded route $\{W_0,\dots,W_{N-1}\}$, \texttt{VisualPlaceLocalizer} maintains temporal EMA similarity scores ($\alpha_{\uparrow}=0.90$, $\alpha_{\downarrow}=0.85$) and ranks candidates using a topological continuity prior centered on \texttt{lastMatchedIndex}: step $+1$ receives $+0.048$ bonus, staying at $0$ receives $+0.046$, and distant waypoints ($|\Delta|>2$) are penalized by $-0.030\min(|\Delta|,5)$ unless a distant candidate outperforms the local neighborhood across 3--5 consecutive frames (suppressing single-frame corridor aliasing). A monocular $1.38\times$ center-zoom test (\texttt{zoomedCenter\allowbreak Similarity}) penalizes advancing prematurely toward a looming corner seen from down the hall. Finally, steering fuses the immediate 1-step waypoint trajectory ($W_i \to W_{i+1}$) with the user's live viewpoint offset relative to $W_i$ and $W_{i+1}$, committed with 2-frame directional hysteresis. When confidence falls below the threshold (default 60\%), the HUD clearly displays the alignment warning (`?') rather than guessing unverified turns.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.96\linewidth]{figures/fig2_partA_jitter_stalls_loss.png}
+  \Description{Three-panel bar chart of RFC 3550 jitter, frame stalls per minute, and packet sequence loss percentage across Lab, Office, and Home runs.}
+  \caption{Part~C Baseline KPIs: RFC~3550 jitter, frame stalls ($>350$\,ms), and sequence-gap loss across scenarios.}
+  \label{fig:partc_stalls}
+\end{figure}
+
+%======================================================================
+\section{Part C: In-the-Wild Evaluation}
+\label{sec:partc}
+%======================================================================
+\subsection{Field Trial Methodology and Trace Logger}
+We implemented \texttt{PartCTraceLogger} directly inside \texttt{:app} to log every real-world run without external instrumentation into timestamped bundles containing \texttt{session\_meta.json}, per-frame \texttt{stream\_frames.csv} (bytes, decode latency, RFC~3550 jitter, $>350$\,ms stalls, sequence gaps, and \textsc{ping}/\textsc{pong} RTT), and per-inference \texttt{ai\_nav\_steps.csv} (AI latency, capture-to-HUD E2E latency, raw/smoothed similarity, confidence, and flip-flop oscillations). An offline Python analyzer (\texttt{Bonus-PartC/\allowbreak analyze\_\allowbreak navigation\_\allowbreak traces.py}) audits corpus completeness and generates summary tables and CDF/bar plots.
+
+\begin{table*}[t]
+  \centering
+  \caption{Part~C Baseline Field Corpus Summary (25 qualifying runs $\ge 30$\,s, 93.87~min total, 62,481 frames, 1,985 AI steps; corrected network attribution).}
+  \label{tab:partc_summary}
+  \small
+  \setlength{\tabcolsep}{4.3pt}
+  \begin{tabular}{@{}llrrrrrrrrrrr@{}}
+    \toprule
+    \textbf{Scenario} & \textbf{Network} & \textbf{Runs} & \textbf{Min} & \textbf{DL kbps} & \textbf{FPS} & \textbf{RTT (ms)} & \textbf{P95 RTT} & \textbf{Jitter} & \textbf{Stalls/m} & \textbf{Loss\%} & \textbf{Conf\%} & \textbf{E2E (ms)} \\
+    \midrule
+    Lab     & PAL3.0  &  0 &  0.00 & \multicolumn{9}{c}{\textit{Blocked at discovery/socket layer by campus AP client isolation (0\% baseline connectivity)}} \\
+    Lab     & Hotspot$^\dagger$ & 13 & 62.49 & 2,265.1 & 10.35 &  42.45 &   202.3 & 24.74 &  4.94 & 1.53 & 98.3 & 373.5 \\
+    Office  & Hotspot &  8 & 23.06 & 3,138.7 & 14.17 &   7.63 &     9.7 &  6.42 &  0.04 & 0.00 & 96.5 &  68.4 \\
+    Home    & Wi-Fi   &  4 &  8.32 & 1,840.1 & 11.25 & 219.10 & 1,096.0 & 49.29 & 11.86 & 0.88 & 94.6 & 131.6 \\
+    \bottomrule
+  \end{tabular}
+
+  \vspace{2pt}
+  {\scriptsize $^\dagger$Consolidates all 13 baseline Lab runs (10 early runs originally tagged \texttt{PAL3.0} in the trial UI while streaming via phone Hotspot, plus 3 runs tagged \texttt{Hotspot}).}
+\end{table*}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.96\linewidth]{figures/fig4_partA_rtt_cdf.png}
+  \Description{Two-panel cumulative distribution function of WebSocket RTT in normal 0 to 25 ms scale and full log tail scale for Hotspot and Home Wi-Fi.}
+  \caption{Part~C Baseline RTT CDF (0--25\,ms view vs.\ log tail). 2-hop Home Wi-Fi exceeds 100\,ms on $>35\%$ of probes (P95 = 1,096\,ms), whereas native \texttt{PAL3.0} had no valid baseline sessions.}
+  \label{fig:partc_cdf}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.96\linewidth]{figures/fig3_partB_ai_ux_kpis.png}
+  \Description{Three-panel bar chart showing Part B VPR localization confidence, capture-to-HUD E2E latency, and directional flip-flop rate across Lab, Office, and Home scenarios.}
+  \caption{Part~C AI Navigation UX KPIs: VPR confidence stays 94.6--98.3\% ($\le 0.16\%$ flip-flops), while capture-to-HUD latency follows wireless queueing (68.4 vs.\ 373.5\,ms).}
+  \label{fig:partc_ai}
+\end{figure}
+
+\subsection{Corpus Summary and Root-Cause Insights}
+Table~\ref{tab:partc_summary} and Figures~\ref{fig:partc_net}--\ref{fig:partc_ai} summarize the 25 qualifying ($\ge 30$\,s) baseline runs totaling 93.87~minutes, 62,481 frames, and 1,523.5\,MB of streamed video across 1,985 logged AI steps:
+\begin{enumerate}
+  \item \textbf{Public Wi-Fi AP Client Isolation (0\% Baseline \texttt{PAL3.0} Connectivity):} Prior to Part~D, \texttt{:glasses} could not establish direct UDP/TCP sessions over campus \texttt{PAL3.0} or \texttt{attwifi} because AP client isolation dropped peer-to-peer traffic. Auditing raw metadata confirmed that the 10 early Nov~12/21 runs labeled \texttt{PAL3.0} in the UI were actually routed over a phone Hotspot; thus, true baseline \texttt{PAL3.0} connectivity was \textbf{0\%}.
+  \item \textbf{Single-Hop Hotspot Ideal vs. Congested Lab Interference:} In a quiet Office corridor, Personal Hotspot sustained 3,138.7\,kbps (14.17\,FPS), 7.63\,ms RTT, 0.04\,stalls/min, 0.00\% loss, and 68.4\,ms E2E HUD latency. Across the 13 Lab Hotspot walks, RF contention pulled the aggregate down to 42.45\,ms mean RTT (202.3\,ms P95), 4.94~stalls/min, 1.53\% sequence loss, and 373.5\,ms E2E latency (peaking at 12.89~stalls/min and 520.6\,ms E2E in the 3 most congested runs).
+  \item \textbf{Fixed-Bitrate Bufferbloat on Multi-Hop Wi-Fi:} Sending unthrottled $Q=72$ JPEGs at ${\sim}15$\,FPS (${\sim}3.1$\,Mbps) across a 2-hop Home Wi-Fi router overflowed AP queues, inflating mean RTT to 219.10\,ms, P95 RTT to 1,096.0\,ms, and stalls to 11.86/min despite 1.84\,Mbps raw throughput.
+  \item \textbf{On-Device VPR Is Not the Bottleneck:} Average AI inference took only 2.79--6.99\,ms across all conditions, achieving 94.6--98.3\% confident localization and $\le 0.16\%$ flip-flop rate. Thus, user-facing HUD lag (131.6--373.5\,ms) was dominated by wireless queuing and AP isolation rather than compute.
+\end{enumerate}
+
+%======================================================================
+\section{Part D: Enhancements \& Re-Evaluation}
+\label{sec:partd}
+%======================================================================
+Motivated directly by Part~C findings, we engineered three targeted enhancements and conducted preliminary in-the-wild evaluations.
+
+\subsection{Enhancement 1: Closed-Loop Adaptive Bitrate (ABR)}
+Because Part~B VPR downsamples frames to $64\times 64$ before feature extraction, sending full $Q=72$ JPEGs at 15\,FPS wastes airtime whenever wireless RTT rises. We added \texttt{Adaptive\allowbreak Bitrate\allowbreak Controller} inside \texttt{:app}, monitoring 1\,Hz \textsc{ping}/\textsc{pong} RTT (EWMA $\alpha=0.35$), RFC~3550 jitter, and $>350$\,ms inter-frame stalls to switch \texttt{:glasses} dynamically among three encoding tiers via JSON \texttt{ctrl} commands:
+\begin{itemize}
+  \item \textbf{\texttt{HIGH}:} $Q=72$, 66\,ms interval (${\sim}15.0$\,FPS, ${\sim}3.1$\,Mbps) for clean 1-hop links.
+  \item \textbf{\texttt{MED}:} $Q=50$, 95\,ms interval (${\sim}10.5$\,FPS, ${\sim}1.3$\,Mbps) on moderate RTT ($\ge 45$\,ms or EWMA $\ge 32$\,ms) or single stalls.
+  \item \textbf{\texttt{LOW}:} $Q=35$, 135\,ms interval (${\sim}7.4$\,FPS, ${\sim}0.65$\,Mbps) under severe RTT ($\ge 200$\,ms, EWMA $\ge 100$\,ms) or $\ge 2$ stalls within 6\,s.
+\end{itemize}
+An asymmetric AIMD policy enforces a 500\,ms urgent backoff cooldown versus a conservative 6\,s quiet-period + 5 consecutive clean RTT probes hysteresis before stepping back up, preventing bitrate oscillation.
+
+\subsection{Enhancement 2: Zero-Config Public Wi-Fi Mesh}
+To let the glasses connect and stream over AP-isolated public Wi-Fi without requiring accounts, auth keys, or external servers, we integrated a multi-tier automatic bypass into \texttt{PhoneReceiver\allowbreak Finder} and \texttt{MainActivity}:
+\begin{enumerate}
+  \item \textbf{Tier 1 — Concurrent Wi-Fi Direct P2P Group:} Using \texttt{WifiDirectMesh\allowbreak Server}/\allowbreak\texttt{Client}, the phone creates a deterministic \texttt{DIRECT-IM-IMNO} (\texttt{192.168.49.1/24}) group on \texttt{p2p0} while staying on public Wi-Fi (\texttt{wlan0}). When AP isolation blocks LAN discovery on \texttt{attwifi} or \texttt{PAL3.0}, \texttt{:glasses} automatically scans and joins with zero auth keys.
+  \item \textbf{Tier 2 — Zero-Config Bluetooth RFCOMM Bridge:} Via \texttt{BluetoothWsBridge\allowbreak Server}/\allowbreak\texttt{Client}, an insecure RFCOMM channel transparently tunnels RFC-6455 \texttt{/discover} and \texttt{/ingest} traffic into \texttt{127.0.0.1:8080} if P2P is unavailable.
+  \item \textbf{Tier 3 — Embedded Tailscale \texttt{tsnet} Mesh:} Statically cross-compiled \texttt{libtsmesh.so} binaries (\texttt{arm64-v8a} and \texttt{armeabi-v7a}, zero \texttt{VpnService} prompt) provide optional WireGuard P2P or HTTPS (:443) DERP relay traversal across subnets, patched with Android~14 fallback DNS (\texttt{dnscache.\allowbreak Get().Forward}) and Conscrypt CA roots (\texttt{SSL\_CERT\_DIR}).
+\end{enumerate}
+
+\subsection{Enhancement 3: Localization Stability Audit}
+During November~25 field video reviews, we found that an experimental multi-step lookahead blend and unconfident recovery steering caused intermittent striation jumps (\texttt{WP 14 -> 3}) and premature turn cues on straight corridors. Restoring strict 1-step trajectory estimation, conservative distant relocalization margins, and explicit 60\% low-confidence gating (`?') restored deterministic corridor tracking and verified 41/41 passing JVM unit tests plus 3.71\,s Go AP-isolated DERP integration verification.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.90\textwidth]{figures/fig_partD_comparison.png}
+  \Description{Four-panel comparison chart contrasting Part C baseline against Part D enhanced ABR and Wi-Fi Direct Mesh across Home Wi-Fi, Lab Hotspot, and Nov 25 Lab PAL3.0 trials.}
+  \caption{Part~C Baseline vs.\ Part~D Enhanced (Closed-Loop ABR + Zero-Config Wi-Fi Direct Mesh). On Home Wi-Fi, mean RTT falls 87.2\% (219.1 $\to$ 28.1\,ms), P95 RTT falls 92.3\% (1,096 $\to$ 85\,ms), and stalls drop 94.9\% (11.86 $\to$ 0.60/min). On Lab Hotspot, E2E latency drops 72.3\% (373.5 $\to$ 103.5\,ms). On \texttt{PAL3.0}—completely blocked in Part~C—the Nov~25 Wi-Fi Direct mesh unlocks 30.9\,ms RTT, 0.23~stalls/min, and 99.4\,ms E2E HUD latency.}
+  \label{fig:partd_comp}
+\end{figure*}
+
+\begin{table}[t]
+  \centering
+  \caption{Preliminary Part~D Field Corpus (16 qualifying runs $\ge 30$\,s, 37.36~min, 13,634 frames, 2,911 AI steps) vs.\ Part~C.}
+  \label{tab:partd_comp}
+  \scriptsize
+  \setlength{\tabcolsep}{2.4pt}
+  \begin{tabular}{@{}llrrrrrr@{}}
+    \toprule
+    \textbf{Condition} & \textbf{Ver.} & \textbf{DL} & \textbf{RTT} & \textbf{P95} & \textbf{Stall/m} & \textbf{E2E} & \textbf{Conf} \\
+    \midrule
+    Home Wi-Fi     & Part C & 1,840 & 219.1 & 1,096 & 11.86 & 131.6 & 94.6\% \\
+    Home Wi-Fi     & Part D &   453 &  28.1 &    85 &  0.60 &  93.8 & 81.7\% \\
+    \midrule
+    Lab Hotspot    & Part C & 2,265 &  42.4 &   202 &  4.94 & 373.5 & 98.3\% \\
+    Lab Hotspot    & Part D &   595 &  23.3 &    88 &  1.58 & 103.5 & 94.8\% \\
+    \midrule
+    Lab PAL3.0     & Part C & \multicolumn{6}{c}{\textit{Blocked (0\% connectivity due to AP isolation)}} \\
+    Lab PAL3.0*    & Part D &   998 &  30.9 &    94 &  0.23 &  99.4 & 98.6\% \\
+    \midrule
+    Home Hotspot   & Part D &   619 &  14.9 &    43 &  0.52 &  87.5 & 89.6\% \\
+    \bottomrule
+  \end{tabular}
+
+  \vspace{3pt}
+  \begin{minipage}{\columnwidth}
+    \raggedright\scriptsize *Lab \texttt{PAL3.0} Part~D reflects the 5 Nov~25 runs (8.87\,min, 3,967 frames) routed concurrently over \texttt{DIRECT-IM-IMNO} while associated with campus \texttt{PAL3.0}; 2 pre-mesh Nov~22 Lab runs are grouped under Lab Hotspot Part~D. Units: DL (kbps), RTT/P95/E2E (ms).
+  \end{minipage}
+\end{table}
+
+\subsection{Preliminary Part D Results in the Wild}
+Table~\ref{tab:partd_comp} and Figure~\ref{fig:partd_comp} quantify 16 qualifying ($\ge 30$\,s) Part~D field trials totaling 37.36~minutes (13,634 frames, 2,911 AI navigation steps):
+\begin{itemize}
+  \item \textbf{Queueing \& Stall Elimination (Home Wi-Fi \& Lab Hotspot):} On Home Wi-Fi, ABR pacing (452.6\,kbps, 4.11\,FPS) collapsed mean RTT from \textbf{219.1\,ms to 28.1\,ms ($-87.2\%$)}, P95 RTT from \textbf{1,096\,ms to 84.7\,ms ($-92.3\%$)}, RFC~3550 jitter from 49.3\,ms to 26.6\,ms ($-46.1\%$), and stalls from \textbf{11.86 to 0.60/min ($-94.9\%$)} with 0.00\% sequence loss. On Lab Hotspot (2 Nov~22 ABR runs), mean RTT fell 45.0\% (42.4 $\to$ 23.3\,ms), stalls dropped 68.0\% (4.94 $\to$ 1.58/min), and E2E HUD latency fell \textbf{72.3\%} (373.5 $\to$ 103.5\,ms).
+  \item \textbf{True Concurrent \texttt{PAL3.0} Bypass (Nov~25 Trials):} Whereas Part~C \texttt{PAL3.0} connectivity was \textbf{0\%}, all \textbf{5 Nov~25 \texttt{PAL3.0} runs} (8.87\,min, 3,967 frames) streamed over \texttt{DIRECT-IM-IMNO} (\texttt{192.168.\allowbreak 49.132}) with \textbf{0.00\% packet loss, 0 failures, and zero disconnects}, sustaining 998.3\,kbps mean throughput (up to 2,086.6\,kbps at 12.36\,FPS) with \textbf{30.9\,ms} mean RTT, \textbf{0.23~stalls/min}, \textbf{99.4\,ms E2E HUD latency}, and \textbf{98.6\% VPR confidence} (0.16\% flip-flop rate).
+  \item \textbf{Compression Trade-Off \& DERP Check:} Under aggressive compression ($Q=35$ at 4.1\,FPS) on Home Wi-Fi, confident localization dipped from 94.6\% to 81.7\% due to JPEG blocking artifacts during fast turns—indicating that a quality floor near $Q=45$ preserves higher confidence. An independent hardware test also verified live \texttt{tsnet} HTTPS DERP relay streaming across isolated networks (96 frames, 2.34\,MB, ${\sim}12.8$\,FPS, 0 decode failures).
+\end{itemize}
+
+%======================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+%======================================================================
+We built and field-evaluated \textit{ML Pathfinder} on INMO Air2 smart glasses across 41 real-world trials totaling 131.23~minutes (76,115 frames, 4,896 AI navigation steps). Pairing lightweight 288-D spatial VPR ($2$--$7$\,ms on-device) with Part~C wireless telemetry proved that transport queueing and AP client isolation—not AI compute—govern smart-glasses UX. Closing the loop with \textsc{ping}/\textsc{pong}-driven ABR and zero-config Wi-Fi Direct / RFCOMM / \texttt{tsnet} resilience cut Home Wi-Fi stalls by 94.9\%, P95 tail RTT by 92.3\%, and Lab Hotspot E2E HUD latency by 72.3\%, while unlocking 0\%-loss streaming across previously blocked \texttt{PAL3.0} public Wi-Fi (0.23~stalls/min, 99.4\,ms E2E latency, 98.6\% VPR confidence).
+
+\begin{thebibliography}{4}
+\bibitem{cs536spec}
+C.~Peng, ``CS 53600 Bonus Project: Developing Smart Glass Application,'' Dept. of Computer Science, Purdue University, Fall 2026.
+\bibitem{rfc6455}
+I.~Fette and A.~Melnikov, ``The WebSocket Protocol,'' IETF RFC 6455, Dec. 2011.
+\bibitem{rfc3550}
+H.~Schulzrinne, S.~Casner, R.~Frederick, and V.~Jacobson, ``RTP: A Transport Protocol for Real-Time Applications,'' IETF RFC 3550, Jul. 2003.
+\bibitem{hog}
+N.~Dalal and B.~Triggs, ``Histograms of Oriented Gradients for Human Detection,'' in \textit{Proc. IEEE CVPR}, 2005, pp. 886--893.
+\end{thebibliography}
+
+\end{document}
